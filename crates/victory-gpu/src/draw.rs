@@ -4381,7 +4381,9 @@ impl State {
         } else {
             crate::residency::prefetch_limit(
                 bytes_at_most,
-                pressured,
+                // (AMRE's adaptive budget module holds this optional work
+                // back from its ELEVATED state on; false when it is off.)
+                pressured || crate::amre::speculation_held(),
                 crate::residency::critical_commit(),
                 crate::residency::limited_host_ram(),
                 crate::texture::live_staging_bytes(),
