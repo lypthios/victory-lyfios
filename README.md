@@ -1,3 +1,125 @@
+# VIctory-Lyfios
+
+A fork of [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)
+(itself built on [foxhound](https://github.com/readmet3xt-lab/foxhound) and
+[VIctory](https://github.com/Marvisak/VIctory)) that adds **AMRE**, an
+experimental Adaptive Memory & Resource Engine. Everything else is upstream's
+work at commit `e1251c31` (`v2026.11.30.03`): the loader, the Direct3D 12
+layer, the shader translator, DLSS and frame generation, the F1 menu and the
+F3 panel are unchanged. GPL-3.0-or-later, as upstream.
+
+This is one person's experiment, not an upstream release. Problems with this
+fork belong in this repository's issues, not upstream's.
+
+## What AMRE is
+
+Console titles are written for one memory shared by the CPU and the GPU. On a
+PC with a graphics card of its own, VIctory already manages the two memories
+with many mechanisms (admission by the video memory budget, pools, sweeps,
+deferred release). AMRE adds one coordinating view over them:
+
+- **Telemetry**: once a second, from a thread of its own, it reads the counters
+  the layer already keeps (video memory budget and use, RAM and commit, bytes
+  by kind, transfers, waits, frame times) and can write them as numbers to a
+  JSONL file. The F3 panel gets a few AMRE lines.
+- **Memory ledger**: a record for each host copy of a title texture, with
+  bytes counted once. It only observes.
+- **Budget controller**: turns the readings into a pressure state (NORMAL,
+  ELEVATED, HIGH, CRITICAL, RECOVERY) with hysteresis, woken by the system's
+  own budget-change notice. When it is switched on, it does one thing under
+  pressure: it holds back the speculative texture prefetch.
+- **Predictor** (off by default): measures which textures come back after
+  they were let go. It recommends and starts no work.
+
+What AMRE does **not** do in this version, by design of its v0.1.1 review:
+it does not change the budget the layer reads, does not evict anything, and
+the prototypes for partial texture detiling, partial reads and a texture
+cache are locked off in every mode (their code is built into tests only).
+
+Honest status: built and tested with synthetic data; **no frame-rate or
+stability gain has been measured in a game**. Treat it as an experiment.
+
+### Switches
+
+| Switch | Values | Default in `victory play` | Meaning |
+|---|---|---|---|
+| `VICTORY_AMRE` | `0`, `observe`, `adaptive` | `adaptive` | off / numbers only / may act |
+| `VICTORY_AMRE_BUDGET` | `0`, `1` | `1` | the budget controller may act (adaptive mode only) |
+| `VICTORY_AMRE_PREDICT` | `0`, `1` | off | the predictor (observe or adaptive) |
+| `VICTORY_AMRE_LOG_DIR` | an absolute folder outside any source tree | none | where the JSONL file goes |
+
+`victory play` (what a launcher starts) applies the recommended profile:
+`VICTORY_AMRE=adaptive` with `VICTORY_AMRE_BUDGET=1`, both named explicitly.
+The engine itself is off unless both are set, so `victory run` without them
+behaves as upstream. To turn it off: F1 menu, **AMRE MEMORY ENGINE** (OFF or
+OBSERVE; needs a restart), or `--set VICTORY_AMRE=0`.
+
+## Building
+
+Windows 10 or 11 x64, [Rust](https://rustup.rs) (the toolchain is pinned in
+`rust-toolchain.toml`), Visual Studio Build Tools with "Desktop development
+with C++", Git.
+
+```powershell
+git clone https://github.com/lypthios/victory-lyfios
+cd victory-lyfios
+# once: put bcpack-tables.bin in place (next section)
+cargo build --locked --release -p victory
+```
+
+The executable is `target\release\victory.exe`. Launchers that build runners
+from source use
+`cargo build --locked --release -p victory --features diagnostics --bins --target x86_64-pc-windows-msvc`,
+which this tree builds as well (`target\x86_64-pc-windows-msvc\release\victory.exe`).
+
+### BCPack tables
+
+One file upstream ships is **not in this repository**:
+`crates/victory-formats/src/bcpack-tables.bin` (77,982 bytes; SHA-256
+`1f1d4760419202bb5672f0c428ce51e456b5d08fbaec8f371d043fd94e01c36b`). Upstream's own
+[docs/asset-policy.md](docs/asset-policy.md) says of it that it is "part of
+the format, not our work, and the repository's licence does not cover" it, so
+the right to redistribute it here could not be confirmed. The build needs it
+(`include_bytes!`). Get it from a copy of upstream you obtained yourself and
+place it at that path; `.gitignore` keeps it out of commits. Without it the
+build stops with "couldn't read ... bcpack-tables.bin".
+
+### NVIDIA's files
+
+DLSS and frame generation need NVIDIA Streamline (`sl.interposer.dll` and its
+plugins). They are NVIDIA's, under NVIDIA's licences, and are never in this
+repository. As upstream: `victory play` looks in the folder
+`VICTORY_STREAMLINE_DIR` names, then in `nvidia-sdk\Streamline\bin\x64` under
+`VICTORY_HOME` (default `%LOCALAPPDATA%\victory`; a launcher's runner folder
+when it sets `VICTORY_HOME`), then in the same folder beside the executable,
+and otherwise offers to fetch the official SDK from
+[NVIDIA-RTX/Streamline](https://github.com/NVIDIA-RTX/Streamline). No path of
+a particular PC is built in.
+`VICTORY_LOCAL_SDK_ONLY=1` forbids any download: only files already there are used.
+
+## Using it from a launcher
+
+The command line, the Cargo layout (`-p victory`, the `diagnostics` feature),
+`victory play` and its options, `VICTORY_HOME` / `VICTORY_CACHE_DIR` /
+`VICTORY_DATA_DIR`, `victory-settings.txt`, F1 and F3 are upstream's, so a
+launcher that manages VIctory-NVIDIA manages this fork the same way. The
+shader cache is keyed by the build, so a first start translates shaders again.
+
+## Credits for this fork
+
+- Everything upstream: see **Credits** below and
+  [docs/UPSTREAM_AUTHORS.md](docs/UPSTREAM_AUTHORS.md). This repository starts
+  from a snapshot of upstream; the commit-by-commit history of that work is in
+  [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA).
+- AMRE was written with [Claude Code](https://claude.com/claude-code) and
+  reviewed with Codex.
+
+---
+
+The rest of this page is upstream's README for VIctory on NVIDIA, kept as it
+was. Where it says "this fork", it means VIctory-NVIDIA; its issue tracker,
+releases and discussions are upstream's, not this repository's.
+
 # VIctory on NVIDIA
 
 > **Reporting a problem?** Please attach **both** logs from the run that went

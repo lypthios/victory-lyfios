@@ -1,5 +1,36 @@
 # Repository Guidelines
 
+## Publication rules (VIctory-Lyfios)
+
+This is the public repository of VIctory-Lyfios
+(`https://github.com/lypthios/victory-lyfios`), a GPL-3.0-or-later fork of
+VIctory-NVIDIA at `e1251c31`. What may be pushed here, and what may not:
+
+- **Only redistributable source and documentation.** Never: anything from a
+  game (executables, assets, shaders, saves, dumps, captures, logs of a run),
+  caches, telemetry files, crash logs, vendor SDKs (NVIDIA Streamline/DLSS,
+  AMD FidelityFX, the D3D12 Agility SDK), built binaries.
+- **Never `crates/victory-formats/src/bcpack-tables.bin`.** Upstream's licence
+  does not cover it; it is git-ignored here and supplied locally to build.
+  Do not re-add it, and do not import upstream history that contains it.
+- **No bytes handed over by a title in tests or docs**: test data is made by
+  our own code. `cargo xtask policy` must pass over the whole tree.
+- **No personal data or machine paths**: no user names, home folders, e-mail
+  addresses other than GitHub no-reply ones, drive layouts of a particular PC.
+  Paths in code and docs are relative, or `%LOCALAPPDATA%`-style.
+- **No credentials** of any kind.
+- Keep `LICENSE`, the README's credits and `docs/UPSTREAM_AUTHORS.md`; changes
+  to upstream files stay GPL-3.0-or-later and say what they change.
+- AMRE's locked prototypes (partial detiling, partial reads, the texture
+  cache) stay locked in `Modules::resolve`, and the budget controller stays
+  opt-in in the engine (`VICTORY_AMRE_BUDGET=1`), until a review with
+  measurements from real sessions says otherwise.
+- Before every push: `git status` clean, `cargo xtask policy`, and a look at
+  `git diff origin/main..HEAD --stat` for anything that is not text.
+
+Private experiments, diagnostics of a particular PC and benchmark data live
+outside this repository and are not referenced from it.
+
 ## Project Overview
 
 VIctory-NVIDIA runs an Xbox Series X|S title's **own x86-64 executable natively on Windows**: no CPU emulation. The title image is mapped into our process, its console imports are bound to our implementations, its D3D12.X calls become host D3D12, and its RDNA2 shader binaries are translated to PC DXIL. This checkout is the NVIDIA fork of upstream VIctory (DLSS, DLSS frame generation, AMD FSR 3 frame generation, fork ray tracing).

@@ -646,6 +646,13 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     }
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     set("VICTORY_FRAME_INTERVAL_US", &(1_000_000.0 / f64::from(fps)).round().to_string());
+    // VIctory-Lyfios' recommended profile: AMRE in its adaptive mode with
+    // the budget controller asked for by name (the engine itself stays off
+    // without both switches, `victory_gpu`'s `amre.rs`). The F1 menu's
+    // AMRE line and `--set` come after this and win: `VICTORY_AMRE=0` or
+    // `observe` there, or `VICTORY_AMRE_BUDGET=0`, turn it off again.
+    set("VICTORY_AMRE", "adaptive");
+    set("VICTORY_AMRE_BUDGET", "1");
     for (k, v) in menu.iter().filter(|(k, _)| !k.starts_with("VICTORY_MENU_")) {
         if k == "VICTORY_TEXTURE_ROOM_PERCENT" {
             s.remove("VICTORY_FRAMEGEN_ROOM_RESERVE");
@@ -2115,6 +2122,28 @@ VICTORY_MENU_S_RES=360
         let (s, _) = settings(&o, &[], Some(Path::new(r"C:\nvidia")));
         assert_eq!(s.get("VICTORY_TEXTURE_ROOM_PERCENT").map(String::as_str), Some("92"));
         assert!(!s.contains_key("VICTORY_FRAMEGEN_ROOM_RESERVE"));
+    }
+
+    /// The recommended profile names AMRE's mode and its budget controller,
+    /// and what the F1 menu saved or `--set` says comes after it.
+    #[test]
+    fn the_recommended_profile_asks_for_amre_and_its_budget_by_name() {
+        let o = options();
+        let (s, _) = settings(&o, &[], None);
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert_eq!((get("VICTORY_AMRE"), get("VICTORY_AMRE_BUDGET")), (Some("adaptive"), Some("1")));
+        // The locked prototypes are asked for by nothing.
+        assert!(!s.keys().any(|k| matches!(k.as_str(), "VICTORY_AMRE_DETILE" | "VICTORY_AMRE_TRANSFER" | "VICTORY_AMRE_CACHE")));
+        // F1: AMRE MEMORY ENGINE, OFF.
+        let menu = [("VICTORY_AMRE".to_owned(), "0".to_owned())];
+        let (s, _) = settings(&o, &menu, None);
+        assert_eq!(s.get("VICTORY_AMRE").map(String::as_str), Some("0"));
+        // `--set` wins over both.
+        let mut o = options();
+        o.more = vec!["VICTORY_AMRE=observe".to_owned(), "VICTORY_AMRE_BUDGET=0".to_owned()];
+        let (s, _) = settings(&o, &menu, None);
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert_eq!((get("VICTORY_AMRE"), get("VICTORY_AMRE_BUDGET")), (Some("observe"), Some("0")));
     }
 
     /// AMD's files are offered only to cards without DLSS Frame Generation (or FSR 3 chosen).
