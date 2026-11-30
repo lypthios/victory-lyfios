@@ -182,6 +182,11 @@ pub(crate) static BY_MODE: [std::sync::atomic::AtomicU64; 28] = [const { std::sy
 struct Last {
     hash: Option<Digest>,
     asked: u64,
+    /// What `crate::watch::changes` said at the last detile on the
+    /// write-watched way: AMRE's partial detile (`crate::amre::texplan`)
+    /// goes by written pages, and a page the runtime swapped under the
+    /// texture since was not written.
+    amre_epoch: u64,
     /// The frame a partly mapped texture was last read in.
     partial: Option<u64>,
     /// Until this frame a guarded texture is hashed at every check: its
@@ -1302,6 +1307,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         return;
     };
     UPLOAD_STAGED.set(true);
+    crate::amre::texture_used(staging.serial);
     use std::sync::atomic::Ordering::Relaxed;
     let baking = BAKING.get();
     if baking {
@@ -1631,6 +1637,7 @@ fn record_upload(
 ) {
     use std::sync::atomic::Ordering::Relaxed;
     const COPY_DEST: u32 = 0x400;
+    crate::amre::texture_uploaded(staging.serial);
     // A texture cut from a block may lie where another did: what the card
     // holds of that one is done with before the first upload into this one.
     if !staging.uploaded.load(Relaxed) && crate::pool::is_pooled(texture) {
@@ -2313,7 +2320,18 @@ impl Staging {
             if !exact && last.asked != 0 && !changed {
                 return 0;
             }
+            // AMRE (`VICTORY_AMRE_DETILE=1` in the adaptive mode; else this
+            // is `None` at its first line): only the subresources the
+            // written pages reach are read and detiled.
+            let epoch = crate::watch::changes();
+            if !exact
+                && last.asked != 0
+                && let Some(read) = self.amre_partial(last, epoch)
+            {
+                return read;
+            }
             last.asked = now;
+            last.amre_epoch = epoch;
             // Read through the copy, which stands unmapped pages: memory of
             // big pools is too slow to ask page by page.
             with_read(size, |read| {
@@ -2634,7 +2652,123 @@ impl Staging {
     }
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
+    /// AMRE's partial detile of a texture in write-watched memory
+    /// (`crate::amre::texplan`, where what makes it right is said and
+    /// tested): the parts of the staging buffer no written page reaches
+    /// keep what the last detile put there. `None`: not asked for, not
+    /// covered, or nothing to leave out; the caller then does what it
+    /// always did. The bytes read.
+    ///
+    /// Asked only after a detile of this staging buffer on this way
+    /// (`last.asked != 0`), under `last`'s lock, and never for a bake
+    /// (`exact`).
+    fn amre_partial(&self, last: &mut Last, epoch: u64) -> Option<usize> {
+        use crate::amre::telemetry::{T, add};
+        use crate::amre::texplan::{Fallback, Plan};
+        if !crate::amre::modules().detile {
+            return None;
+        }
+        // The card's own detile takes the bytes whole, and levels on demand
+        // judge anew at every detile which levels are the title's.
+        if self.gpu.is_some() || self.on_demand {
+            return None;
+        }
+        // The runtime changed a mapping since the last detile, or is
+        // changing one now: pages may show other bytes with no write seen.
+        if epoch != last.amre_epoch || !epoch.is_multiple_of(2) {
+            add(T::PlanFallback, 1);
+            return None;
+        }
+        let plan = match Plan::new(&self.layout, self.read as u64, self.mips, self.first, self.footprints.len()) {
+            Ok(plan) => plan,
+            Err(Fallback::Single) => return None,
+            Err(_) => {
+                add(T::PlanFallback, 1);
+                return None;
+            }
+        };
+        let start = self.memory as usize;
+        let (now, pages) = waited(1, || crate::watch::writes(start, start + self.read, false))?;
+        let written = plan.written(start, crate::watch::PAGE, &pages, last.asked);
+        let some = written.iter().filter(|w| **w).count();
+        // Every part written: the whole way is the same work, in one read.
+        // None (the journal moved on between the two askings): the whole
+        // way too, which reads what is there now.
+        if some == 0 || some == written.len() {
+            return None;
+        }
+        last.asked = now;
+        let size = self.read;
+        let partial_read = crate::amre::modules().transfer;
+        let (done, kept) = plan.bytes(&written);
+        with_read(size, |read| {
+            if partial_read {
+                // The thread's buffer keeps whatever it held outside these
+                // stretches: a part's detile reads its own stretch only.
+                for (from, to) in plan.spans(&written) {
+                    // SAFETY: `from..to` lies in the `size` bytes of the
+                    // buffer and of the texture's memory (`Plan::new`).
+                    let (into, out_of) = unsafe { (read.as_mut_ptr().add(from), self.memory.add(from)) };
+                    crate::host::copy_mapped(into, out_of, to - from, false);
+                }
+            } else {
+                crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+            }
+            self.detile_parts(read, Some(&written), done as usize);
+        });
+        add(T::DetilePartial, 1);
+        add(T::DetilePartsDone, some as u64);
+        add(T::DetilePartsKept, (written.len() - some) as u64);
+        add(T::DetileBytesKept, kept);
+        if partial_read {
+            add(T::ReadBytesKept, (size as u64).saturating_sub(done));
+        }
+        Some(if partial_read { done as usize } else { size })
+    }
+
+    /// What the bytes this staging buffer is detiled into depend on beside
+    /// the texture's memory: the layout, the parts' places in the buffer,
+    /// the console (its pipes shape the XOR modes). For AMRE's cache.
+    fn amre_shape(&self) -> Vec<u64> {
+        let d = &self.layout.desc;
+        let console = match crate::console::current() {
+            crate::console::Console::SeriesX => 0,
+            crate::console::Console::SeriesS => 1,
+        };
+        let mut shape = vec![
+            d.dimension as u64,
+            u64::from(d.width),
+            u64::from(d.height),
+            u64::from(d.depth),
+            u64::from(d.mips),
+            u64::from(d.element_bytes),
+            u64::from(d.block),
+            u64::from(d.samples),
+            u64::from(d.swizzle.0),
+            console,
+            u64::from(self.first),
+            u64::from(self.mips),
+            self.bytes,
+            self.read as u64,
+        ];
+        for (footprint, &rows) in self.footprints.iter().zip(&self.rows) {
+            let f = footprint.Footprint;
+            shape.extend([footprint.Offset, u64::from(f.RowPitch), u64::from(f.Depth), u64::from(rows), u64::from(f.Width), u64::from(f.Height), f.Format.0 as u64]);
+        }
+        shape
+    }
+
     fn detile(&self, tiled: &[u8]) {
+        let size = (self.layout.size as usize).min(tiled.len());
+        self.detile_parts(tiled, None, size);
+    }
+
+    /// Detiles `tiled` into the staging buffer: every part, or with `only`
+    /// the parts it marks ([`Staging::amre_partial`]; the others keep
+    /// their bytes). `counted`: the bytes of title memory this is counted
+    /// as in [`DETILED`].
+    fn detile_parts(&self, tiled: &[u8], only: Option<&[bool]>, counted: usize) {
+        crate::amre::texture_written(self.serial);
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
@@ -2678,10 +2812,42 @@ impl Staging {
             crate::gpudetile::STATS[3].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
             return;
         }
-        DETILED[1].fetch_add(size as u64, Relaxed);
+        DETILED[1].fetch_add(counted as u64, Relaxed);
         DETILED[2].fetch_add(1, Relaxed);
         let _timed = DetileTimed(started);
+        // AMRE's cache (`VICTORY_AMRE_CACHE=1` in the adaptive mode): the
+        // first filling of a staging buffer whose texture's memory holds
+        // what an earlier one's held (a host copy let go and made again)
+        // is a copy of that one's bytes. Only the first: a texture the
+        // title keeps writing would fill the cache with pictures nobody
+        // asks for again.
+        let cached = only.is_none() && !self.on_demand && crate::amre::modules().cache && !self.uploaded.load(Relaxed);
+        let key = cached.then(|| {
+            crate::amre::cache::Key::new("detile", crate::amre::cache::DETILE_VERSION, env!("VICTORY_BUILD"), &self.amre_shape(), &tiled[..size])
+        });
+        if let Some(key) = &key
+            && let Some(bytes) = crate::amre::cache::global().get(key, self.bytes as usize)
+        {
+            // SAFETY: the mapped staging buffer holds `self.bytes` bytes,
+            // which is the length `get` was asked for; written only here,
+            // under `last`'s lock.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data, bytes.len()) };
+            crate::amre::telemetry::add(crate::amre::telemetry::T::CacheHit, 1);
+            crate::amre::telemetry::add(crate::amre::telemetry::T::CacheBytes, bytes.len() as u64);
+            return;
+        }
+        // To be kept: detiled into memory of our own first (the staging
+        // buffer's mapping is not memory to read back from), then copied.
+        let mut own = key.as_ref().map(|_| vec![0u8; self.bytes as usize]);
+        let into = own.as_mut().map_or(self.data, |own| own.as_mut_ptr());
+        // (A partial one is counted by its caller, with what it left out.)
+        if only.is_none() && crate::amre::observing() {
+            crate::amre::telemetry::add(crate::amre::telemetry::T::DetileFull, 1);
+        }
         for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
+            if only.is_some_and(|only| !only.get(i).copied().unwrap_or(true)) {
+                continue;
+            }
             let (mip, slice) = self.part(i);
             let f = footprint.Footprint;
             let pitch = f.RowPitch as usize;
@@ -2690,9 +2856,10 @@ impl Staging {
             // block of the pool goes on with another texture's.
             let len = (pitch * rows as usize * f.Depth as usize)
                 .min(self.bytes.saturating_sub(footprint.Offset) as usize);
-            // SAFETY: the subresource's part of the mapped staging buffer.
+            // SAFETY: the subresource's part of the mapped staging buffer
+            // (or of `own`, which is as long).
             let linear = unsafe {
-                std::slice::from_raw_parts_mut(self.data.add(footprint.Offset as usize), len)
+                std::slice::from_raw_parts_mut(into.add(footprint.Offset as usize), len)
             };
             if mip < 32 && held & (1 << mip) == 0 {
                 // Not the title's: zeros, not what lies in that memory.
@@ -2706,6 +2873,12 @@ impl Staging {
                 tracing::warn!(?e, mip, slice, "texture not detiled");
                 return;
             }
+        }
+        if let (Some(key), Some(own)) = (key, own) {
+            // SAFETY: as above: `self.bytes` bytes of the mapped staging buffer.
+            unsafe { std::ptr::copy_nonoverlapping(own.as_ptr(), self.data, own.len()) };
+            crate::amre::telemetry::add(crate::amre::telemetry::T::CacheMiss, 1);
+            crate::amre::cache::global().put(key, own);
         }
     }
 }
