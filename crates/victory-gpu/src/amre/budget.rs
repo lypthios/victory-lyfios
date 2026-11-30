@@ -345,10 +345,9 @@ pub(crate) mod notify {
     /// Starts the thread (once: [`super::super::tick`]).
     pub(crate) fn start() {
         let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
-        if running.is_some() {
+        if running.is_some() || STOP.load(Ordering::Acquire) {
             return;
         }
-        STOP.store(false, Ordering::Release);
         // SAFETY: an unnamed auto-reset event of our own.
         let event = match unsafe { CreateEventW(None, false, false, None) } {
             Ok(event) => event,
@@ -474,7 +473,7 @@ mod tests {
         let began = std::time::Instant::now();
         notify::stop();
         assert!(began.elapsed() < std::time::Duration::from_millis(900), "the thread ended at a poll, not when told");
-        // Stopped twice, and started again: neither hangs nor panics.
+        // Stopped twice and late sweeps cannot restart the worker.
         notify::stop();
         notify::start();
         notify::stop();

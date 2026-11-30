@@ -26,7 +26,7 @@ use super::budget;
 
 /// The schema of the lines written; raised with every change of a field's
 /// meaning.
-pub(crate) const SCHEMA: u32 = 1;
+pub(crate) const SCHEMA: u32 = 2;
 
 /// AMRE's own counters (everything else is read from the layer's).
 #[derive(Clone, Copy)]
@@ -328,6 +328,7 @@ pub(crate) fn look(noticed: bool) {
     let fallback = crate::residency::fallback_live_bytes();
     let direct = crate::residency::direct_live_bytes();
     let (hits, misses) = crate::shader_cache::counts();
+    let predict = super::predict::global().stats();
     let committed = process_committed();
 
 
@@ -610,8 +611,9 @@ impl Line {
 /// Whether `dir` or a folder above it is a VIctory source tree (holds the
 /// `.victory-root` marker): nothing a run writes may land in one.
 pub(crate) fn inside_source_tree(dir: &Path) -> bool {
-    let resolved = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    resolved.ancestors().any(|a| a.join(".victory-root").is_file())
+    dir.ancestors()
+        .find_map(|ancestor| std::fs::canonicalize(ancestor).ok())
+        .is_none_or(|resolved| resolved.ancestors().any(|a| a.join(".victory-root").is_file() || a.join(".git").exists()))
 }
 
 /// The file's path in `dir` for this process.
@@ -622,8 +624,8 @@ fn file_in(dir: &Path) -> PathBuf {
 
 /// The file, opened at the first line: `None` for good when no folder is
 /// named, or the one named is refused or cannot be written.
-fn file() -> &'static Mutex<Option<std::fs::File>> {
-    static FILE: std::sync::OnceLock<Mutex<Option<std::fs::File>>> = std::sync::OnceLock::new();
+fn file() -> &'static Mutex<Option<(std::fs::File, usize)>> {
+    static FILE: std::sync::OnceLock<Mutex<Option<(std::fs::File, usize)>>> = std::sync::OnceLock::new();
     FILE.get_or_init(|| {
         let opened = std::env::var_os("VICTORY_AMRE_LOG_DIR").filter(|v| !v.is_empty()).map(PathBuf::from).and_then(|dir| {
             if !dir.is_absolute() || inside_source_tree(&dir) {
@@ -631,7 +633,10 @@ fn file() -> &'static Mutex<Option<std::fs::File>> {
                 return None;
             }
             std::fs::create_dir_all(&dir).ok()?;
-            let mut file = std::fs::File::create(file_in(&dir)).ok()?;
+            if inside_source_tree(&dir) {
+                return None;
+            }
+            let mut file = std::fs::File::create_new(file_in(&dir)).ok()?;
             let mut head = Line::new("start");
             head.s("mode", super::mode().name());
             let build: String = option_env!("VICTORY_BUILD")
@@ -645,20 +650,24 @@ fn file() -> &'static Mutex<Option<std::fs::File>> {
             for (key, on) in [("budget", modules.budget), ("detile", modules.detile), ("transfer", modules.transfer), ("cache", modules.cache), ("predict", modules.predict)] {
                 head.u(key, u64::from(on));
             }
-            file.write_all(head.finish().as_bytes()).ok()?;
-            Some(file)
+            let head = head.finish();
+            file.write_all(head.as_bytes()).ok()?;
+            Some((file, head.len()))
         });
         Mutex::new(opened)
     })
 }
 
 fn write_line(line: Line) {
+    const FILE_LIMIT: usize = 64 << 20;
     let mut file = file().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(open) = file.as_mut()
-        && open.write_all(line.finish().as_bytes()).is_err()
-    {
-        // A full disk or a folder gone: no more tries, the run goes on.
-        *file = None;
+    if let Some((open, written)) = file.as_mut() {
+        let line = line.finish();
+        if line.len() > FILE_LIMIT.saturating_sub(*written) || open.write_all(line.as_bytes()).is_err() {
+            *file = None;
+        } else {
+            *written += line.len();
+        }
     }
 }
 

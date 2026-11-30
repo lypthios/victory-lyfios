@@ -173,6 +173,7 @@ const KEPT: &[&str] = &[
     "VICTORY_CACHE_DIR",
     "VICTORY_DATA_DIR",
     "VICTORY_STREAMLINE_DIR",
+    "VICTORY_LOCAL_SDK_ONLY",
     "VICTORY_FIDELITYFX_DIR",
     "VICTORY_LOG",
     "VICTORY_ALLOW_MODDED",
@@ -944,10 +945,13 @@ fn force_mfg(s: &mut std::collections::BTreeMap<String, String>) {
 
 /// With MFG Unlocker on: the DLL, fetched first where it is missing (no question: turning it on
 /// was the choice). `None`: not there (the reason said).
-fn mfg_dll() -> Option<PathBuf> {
+fn mfg_dll(local_only: bool) -> Option<PathBuf> {
     let to = mfg_home().ok()?;
     let dll = to.join(MFG_DLL);
     if !dll.is_file() {
+        if local_only {
+            return None;
+        }
         println!("MFG UNLOCKER is on and not on this PC yet: downloading it.");
         if let Err(e) = fetch_mfg(&to) {
             println!("{e:#}");
@@ -1388,10 +1392,11 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
     let menu_file = home.join("victory-settings.txt");
     let menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
+    let local_only = std::env::var_os("VICTORY_LOCAL_SDK_ONLY").is_some_and(|v| v == "1");
     let picked = menu.iter().rev().find(|(k, _)| k == "VICTORY_MENU_DLSS").map(|(_, v)| v.as_str());
     let (planned, _) = settings(o, &menu, Some(Path::new(".")));
     let uses_pc_fsr = planned.get("VICTORY_PC_FSR").is_some_and(|v| v == "1");
-    if !uses_pc_fsr && planned.contains_key("VICTORY_DLSS") && streamline_dir(&here).is_none() {
+    if !local_only && !uses_pc_fsr && planned.contains_key("VICTORY_DLSS") && streamline_dir(&here).is_none() {
         offer_dlss(picked.is_some_and(|d| DLSS_MODES.contains(&d)));
     }
     let streamline = streamline_dir(&here);
@@ -1411,7 +1416,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // FSR 3 made ready: AMD's files, asked for only where they would be used (FSR 3 chosen,
     // or a card without DLSS Frame Generation).
     if s.contains_key("VICTORY_FSR_FRAMEGEN") || uses_pc_fsr {
-        if !uses_pc_fsr && fidelityfx_dir(&here).is_none() {
+        if !local_only && !uses_pc_fsr && fidelityfx_dir(&here).is_none() {
             let chosen = s.get("VICTORY_MENU_FG_TYPE").is_some_and(|t| matches!(t.as_str(), "fsr" | "fsr4"));
             let card = victory_hle::streamline::adapter_name().unwrap_or_default();
             if chosen || !victory_hle::streamline::dlss_framegen_card(&card) {
@@ -1425,7 +1430,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // MFG Unlocker (F1, MFG UNLOCKER): DLSS frame generation on RTX 20 and 30 cards. Asked once
     // on such a card with DLSS on, where the choice was never made and no mod DLL is beside us.
     let mods = mod_dlls(&here);
-    if s.contains_key("VICTORY_DLSS")
+    if !local_only && s.contains_key("VICTORY_DLSS")
         && !menu.iter().any(|(k, _)| k == "VICTORY_MFG_UNLOCKER")
         && !s.contains_key("VICTORY_MFG_UNLOCKER")
         && mods.is_empty()
@@ -1445,7 +1450,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     }
     // Fetched once it is on, as turning it on said; loaded only where it unlocks something.
     if s.get("VICTORY_MFG_UNLOCKER").is_some_and(|v| v == "1")
-        && let Some(dll) = mfg_dll()
+        && let Some(dll) = mfg_dll(local_only)
     {
         if mfg_loaded(&s) {
             s.insert("VICTORY_MFG_UNLOCKER_DLL".to_owned(), dll.to_string_lossy().into_owned());
