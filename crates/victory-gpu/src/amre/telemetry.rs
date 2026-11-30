@@ -78,19 +78,16 @@ pub(crate) fn allocation_refused(hresult: i32) {
     OWN[T::LastAllocationHresult as usize].store(u64::from(hresult as u32), Relaxed);
 }
 
-/// The device is gone (`host.rs` `fail`): noted, and the file's last line
-/// written at once, since the process ends right after.
+/// The device is gone (`host.rs` `fail`): record the HRESULT and cancel
+/// without waiting for file I/O before the original fatal diagnostics.
 pub(crate) fn device_removed(reason: i32) {
     if !super::observing() {
         return;
     }
     add(T::DeviceRemoved, 1);
     OWN[T::DeviceRemovedReason as usize].store(u64::from(reason as u32), Relaxed);
-    let mut line = Line::new("device_removed");
-    line.hex("reason", reason as u32);
-    line.s("state", budget::current().name());
-    line.u("frame", crate::frame::current());
-    write_line(line);
+    budget::notify::cancel();
+    tracing::error!(hresult = format_args!("{:#010x}", reason as u32), state = budget::current().name(), "AMRE: device removed");
 }
 
 // ---------------------------------------------------------------- frames
@@ -241,7 +238,7 @@ struct Engine {
     sends: [Since; 2],
     detiled: [Since; 3],
     /// For the panel: the last line's figures.
-    shown: Shown,
+    was_critical: bool,
 }
 
 /// What the panel shows of the last look.
@@ -249,19 +246,16 @@ struct Engine {
 struct Shown {
     state: &'static str,
     budget_mib: u64,
-    given_mib: u64,
     used_mib: u64,
     up_mib_s: f64,
     back_mib_s: f64,
     reused: u64,
-    unaccounted_mib: i64,
-    cache_hits: u64,
-    cache_asked: u64,
     alerts: u64,
     fallbacks: u64,
 }
 
 static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
+static SHOWN: Mutex<Option<Shown>> = Mutex::new(None);
 
 /// A look, from the engine's thread: the controller's step, and once a
 /// second the line. `noticed`: the system's budget notice woke the thread.
@@ -275,7 +269,6 @@ pub(crate) fn look(noticed: bool) {
         Some(s) => (s.ullAvailPhys, crate::residency::available_commit(s), s.ullTotalPhys, s.ullTotalPageFile),
         None => (u64::MAX, u64::MAX, 0, 0),
     };
-    let numbers = crate::host::amre_numbers();
     let compiling = crate::pipeline::making();
     let reading = budget::look(
         budget::Sample {
@@ -286,7 +279,7 @@ pub(crate) fn look(noticed: bool) {
             shared_used: shared[1],
             physical_free,
             commit_free,
-            retiring: numbers.retiring,
+            retiring: 0,
             compiling,
         },
         noticed,
@@ -294,7 +287,6 @@ pub(crate) fn look(noticed: bool) {
     if super::modules().predict {
         super::predict::tick(now_ms);
     }
-    super::cache::pressure(reading.state);
     let mut guard = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
     let engine = guard.get_or_insert_with(|| Engine { started_ms: now_ms, frames_before: vec![0; BUCKETS], ..Engine::default() });
     if engine.lines != 0 && now_ms < engine.last_line_ms + 1000 {
@@ -303,13 +295,14 @@ pub(crate) fn look(noticed: bool) {
     let seconds = if engine.lines == 0 { 1.0 } else { (now_ms - engine.last_line_ms) as f64 / 1000.0 };
     engine.last_line_ms = now_ms;
     engine.lines += 1;
+    let numbers = crate::host::amre_numbers();
 
     // Frames: this second's, and the run's.
     let frames = frames_now();
-    let lately: Vec<u64> = frames.iter().zip(&engine.frames_before).map(|(now, before)| now - before).collect();
+    let lately: Vec<u64> = frames.iter().zip(&engine.frames_before).map(|(now, before)| now.saturating_sub(*before)).collect();
     let (second, run) = (frame_stats(&lately), frame_stats(&frames));
     let sum_us = FRAME_SUM_US.load(Relaxed);
-    let second_us = sum_us - engine.frame_sum_before;
+    let second_us = sum_us.saturating_sub(engine.frame_sum_before);
     engine.frames_before = frames;
     engine.frame_sum_before = sum_us;
     let fps = if second_us != 0 { second.frames as f64 * 1e6 / second_us as f64 } else { 0.0 };
@@ -334,23 +327,9 @@ pub(crate) fn look(noticed: bool) {
     let staging = crate::texture::live_staging_bytes();
     let fallback = crate::residency::fallback_live_bytes();
     let direct = crate::residency::direct_live_bytes();
-    // What of the card's use the layer's own counts do not explain: the
-    // driver's, the SDKs' (Streamline's frames), the swap chain, command
-    // memory, and whatever is counted nowhere. Negative: counted twice, or
-    // counted and not resident on the card.
-    let counted_card = host_textures[1] + aliased + pool_free + direct;
-    let unaccounted = own[1] as i64 - counted_card as i64;
     let (hits, misses) = crate::shader_cache::counts();
-    let generated = match crate::streamline::framegen_reading() {
-        crate::streamline::FramegenReading::Off => Some(1),
-        crate::streamline::FramegenReading::Dlss(count) => count.map(u64::from),
-        // FSR 3 gives no count of frames shown: not measurable here.
-        crate::streamline::FramegenReading::Fsr => None,
-    };
-    let cache = super::cache::global().stats();
-    let predict = super::predict::global().stats();
     let committed = process_committed();
-    let given = if super::modules().budget { budget::effective(own[0]) } else { own[0] };
+
 
     let mut line = Line::new("look");
     line.u("t_ms", now_ms - engine.started_ms);
@@ -367,7 +346,8 @@ pub(crate) fn look(noticed: bool) {
     // Memory.
     line.u("local_budget", own[0]);
     line.u("local_used", own[1]);
-    line.u("local_budget_given", given);
+    line.u("local_budget_given", own[0]);
+    line.u("dxgi_memory_sample_available", u64::from(groups.is_some()));
     line.i("local_margin", own[0] as i64 - own[1] as i64);
     line.u("shared_budget", shared[0]);
     line.u("shared_used", shared[1]);
@@ -376,7 +356,7 @@ pub(crate) fn look(noticed: bool) {
     line.u("ram_total", physical_total);
     line.opt("commit_free", (commit_free != u64::MAX).then_some(commit_free));
     line.u("commit_limit", commit_limit);
-    line.u("process_committed", committed);
+    line.opt("process_committed", committed);
     // Bytes by class, from the layer's own counts.
     line.u("host_textures", host_textures[0]);
     line.u("host_texture_bytes", host_textures[1]);
@@ -393,14 +373,15 @@ pub(crate) fn look(noticed: bool) {
     line.u("scratch_spare_bytes", numbers.alive[4]);
     line.u("scratch_reused", numbers.alive[5]);
     line.u("upload_other_bytes", numbers.alive[7]);
-    line.i("local_unaccounted", unaccounted);
+    line.null("local_unaccounted");
     // Twice in memory, as far as it can be told: the PC's copies of title
     // buffers (needed: the card cannot read title memory) and the linear
     // copies of title textures (needed while a texture can change; the
     // most that letting idle ones go could give back).
     line.u("duplicate_bytes", mirrors + staging);
     line.u("duplicate_reducible_upper_bytes", staging);
-    // The ledger.
+    // The ledger covers the host copies registered for title textures.
+    line.s("ledger_scope", "observed_title_host_texture_copies");
     line.u("ledger_live", ledger.live);
     line.u("ledger_logical", ledger.logical);
     line.u("ledger_committed", ledger.committed);
@@ -421,7 +402,8 @@ pub(crate) fn look(noticed: bool) {
     }
     // Memory has just become critically short: what holds the most, in
     // numbers (no address, no name), once for each time it does.
-    if reading.state == budget::State::Critical && engine.shown.state != budget::State::Critical.name() {
+    let critical = reading.state == budget::State::Critical;
+    if critical && !engine.was_critical {
         for r in super::ledger::global().largest(5) {
             tracing::info!(
                 id = r.id,
@@ -441,6 +423,7 @@ pub(crate) fn look(noticed: bool) {
             );
         }
     }
+    engine.was_critical = critical;
     // Resources.
     line.u("retiring_objects", numbers.retiring);
     line.u("retired_at_once", numbers.retired[0]);
@@ -488,12 +471,12 @@ pub(crate) fn look(noticed: bool) {
     // Caches.
     line.u("shader_cache_hits", hits);
     line.u("shader_cache_misses", misses);
-    line.u("detile_cache_hits", cache.hits);
-    line.u("detile_cache_misses", cache.misses);
-    line.u("detile_cache_bytes", cache.bytes);
-    line.u("detile_cache_entries", cache.entries);
-    line.u("detile_cache_evicted", cache.evicted);
-    line.u("detile_cache_corrupt", cache.corrupt);
+    line.u("detile_cache_hits", 0);
+    line.u("detile_cache_misses", 0);
+    line.u("detile_cache_bytes", 0);
+    line.u("detile_cache_entries", 0);
+    line.u("detile_cache_evicted", 0);
+    line.u("detile_cache_corrupt", 0);
     // The predictor.
     line.u("predict_asked", predict.predictions);
     line.u("predict_right", predict.right);
@@ -501,12 +484,9 @@ pub(crate) fn look(noticed: bool) {
     line.u("predict_keep_ms", predict.recommended_keep_ms);
     line.u("predict_wasted_bytes", predict.wasted_bytes);
     // Frames.
-    line.f("fps_rendered", fps);
-    line.opt("generated_per_rendered", generated);
-    match generated {
-        Some(per) => line.f("fps_presented", fps * per as f64),
-        None => line.null("fps_presented"),
-    }
+    line.f("present_calls_per_second", fps);
+    line.null("generated_per_rendered");
+    line.null("fps_presented");
     line.u("frames", second.frames);
     line.f("frame_ms_mean", mean_ms);
     line.f("frame_ms_p50", second.p50);
@@ -526,55 +506,47 @@ pub(crate) fn look(noticed: bool) {
     line.hex("device_removed_reason", counted(T::DeviceRemovedReason) as u32);
 
     let mib = |bytes: u64| bytes >> 20;
-    engine.shown = Shown {
+    let shown = Shown {
         state: reading.state.name(),
         budget_mib: mib(own[0]),
-        given_mib: mib(given),
         used_mib: mib(own[1]),
         up_mib_s: preparing[1] as f64 / seconds / f64::from(1u32 << 20),
         back_mib_s: copy_back[1] as f64 / seconds / f64::from(1u32 << 20),
         reused: numbers.alive[5] + crate::texback::pool_hits(),
-        unaccounted_mib: unaccounted >> 20,
-        cache_hits: cache.hits,
-        cache_asked: cache.hits + cache.misses,
         alerts: budget::CRITICALS.load(Relaxed) + counted(T::AllocationRefused),
         fallbacks: counted(T::PlanFallback),
     };
     // The file is written with the engine's state let go: the panel reads
     // that state from the presenting thread and must not wait for a disk.
     drop(guard);
+    *SHOWN.lock().unwrap_or_else(|e| e.into_inner()) = Some(shown);
     write_line(line);
 }
 
-fn process_committed() -> u64 {
+fn process_committed() -> Option<u64> {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
     // SAFETY: our own process and a structure of the size said.
-    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
-    c.PagefileUsage as u64
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    (ok != 0).then_some(c.PagefileUsage as u64)
 }
 
 /// The panel's lines (`host/panel.rs`): the mode and the state, the budget,
 /// transfers, what was taken again instead of made, alerts.
 pub(crate) fn panel_lines(mode: super::Mode, modules: super::Modules) -> Vec<String> {
-    let shown = ENGINE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|e| e.shown).unwrap_or_default();
+    let shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or_default();
     let gb = |mib: u64| mib as f64 / 1024.0;
     let acts = if mode == super::Mode::Adaptive && modules.budget { "ACTS" } else { "WATCHES" };
     let mut lines = vec![
         format!("AMRE {}  {}  {acts}", mode.name(), if shown.state.is_empty() { "STARTING" } else { shown.state }).to_uppercase(),
         format!(
-            "AMRE VRAM {:.1}/{:.1} GB  GIVEN {:.1}  OTHER {:.1}",
+            "AMRE VRAM {:.1}/{:.1} GIB",
             gb(shown.used_mib),
             gb(shown.budget_mib),
-            gb(shown.given_mib),
-            shown.unaccounted_mib as f64 / 1024.0
         ),
         format!("AMRE UP {:.0} MB/S  BACK {:.1}  REUSED {}", shown.up_mib_s, shown.back_mib_s, shown.reused),
     ];
-    if modules.cache && shown.cache_asked != 0 {
-        lines.push(format!("AMRE CACHE {:.0}% OF {}", shown.cache_hits as f64 * 100.0 / shown.cache_asked as f64, shown.cache_asked));
-    }
     if shown.alerts != 0 || shown.fallbacks != 0 {
         lines.push(format!("AMRE ALERTS {}  FALLBACKS {}", shown.alerts, shown.fallbacks));
     }
@@ -743,7 +715,7 @@ mod tests {
         let began = std::time::Instant::now();
         let mut sum = 0u64;
         for i in 0..n {
-            sum = sum.wrapping_add(crate::amre::effective_budget(u64::from(i)));
+            sum = sum.wrapping_add(u64::from(i) + u64::from(crate::amre::speculation_held()));
             frame();
         }
         let per_door_off = began.elapsed().as_nanos() as f64 / f64::from(n) / 2.0;

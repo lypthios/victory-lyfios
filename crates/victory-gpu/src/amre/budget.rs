@@ -1,14 +1,8 @@
 //! The adaptive budget controller: the card's budget and use, the PC's free
 //! memory and commit, and how fast the use grows, as one pressure state.
 //!
-//! Every admission line of the layer (`resource.rs` `room`, `pool.rs`,
-//! `ahead.rs`, `shadow.rs`, `uav_pool.rs`...) asks `Host::video_memory` on
-//! its own and compares the use with its own share of the budget; nothing
-//! tells them of each other, of a budget the system just lowered, or of the
-//! PC's memory running out while the card's does not. This state is that
-//! one word. In the adaptive mode it reaches them through the budget they
-//! already read ([`effective`]): a lower one moves all their lines
-//! together, and the sweep's pressured trims run ([`State::trims`]).
+//! Only the optional texture prefetch allowance uses the pressure state.
+//! Required allocations, DXGI budgets and the upstream trims keep their policy.
 //!
 //! The numbers below are starting values to be checked against sessions,
 //! not measured optima. The state never goes by a single sample down: a
@@ -46,9 +40,7 @@ const MARGIN: u64 = 30;
 #[repr(u8)]
 pub(crate) enum State {
     Normal = 0,
-    /// After [`State::High`] or [`State::Critical`]: calm readings, the
-    /// budget still held a little lower, so that what was just let go is
-    /// not made again at once.
+    /// After high pressure, a dwell before returning to Normal.
     Recovery = 1,
     Elevated = 2,
     High = 3,
@@ -74,22 +66,6 @@ impl State {
             State::High => "HIGH",
             State::Critical => "CRITICAL",
         }
-    }
-
-    /// The share of the system's budget the layer is given, in hundredths.
-    pub(crate) fn budget_percent(self) -> u64 {
-        match self {
-            State::Normal => 100,
-            State::Elevated => 98,
-            State::Recovery => 97,
-            State::High => 95,
-            State::Critical => 90,
-        }
-    }
-
-    /// Whether the sweep's pressured trims are asked for.
-    pub(crate) fn trims(self) -> bool {
-        self >= State::High
     }
 
     /// Whether speculative work is held back.
@@ -180,30 +156,30 @@ impl Controller {
         };
         if s.local_budget != 0 {
             // (Thousandths, in 128 bits: a use of many GiB times 1000.)
-            let share = (u128::from(s.local_used) * 1000 / u128::from(s.local_budget)) as u64;
-            if share + margin >= CRITICAL {
+            let share = u128::from(s.local_used) * 1000 / u128::from(s.local_budget);
+            if share + u128::from(margin) >= u128::from(CRITICAL) {
                 raise(State::Critical, why::CARD);
-            } else if share + margin >= HIGH {
+            } else if share + u128::from(margin) >= u128::from(HIGH) {
                 raise(State::High, why::CARD);
-            } else if share + margin >= ELEVATED {
+            } else if share + u128::from(margin) >= u128::from(ELEVATED) {
                 raise(State::Elevated, why::CARD);
             }
             // The system cut the budget and what is in use is now near it:
             // what the layer admitted against the old budget is too much.
-            if cut && share >= ELEVATED {
+            if cut && share >= u128::from(ELEVATED) {
                 raise(State::High, why::CUT);
             }
             // Growing towards the line: slowed before it is there.
             if !relaxed && self.slope > 0.0 {
                 let ahead = s.local_used as f64 + self.slope * (AHEAD_MS as f64 / 1000.0);
-                if ahead * 1000.0 >= (HIGH * s.local_budget) as f64 {
+                if ahead * 1000.0 >= HIGH as f64 * s.local_budget as f64 {
                     raise(State::Elevated, why::GROWTH);
                 }
             }
             // The driver's compiler takes memory of both kinds while it
             // works (`compilemem.rs`): with the card near its line already,
             // new optional work waits.
-            if s.compiling != 0 && share + margin >= ELEVATED - 20 {
+            if s.compiling != 0 && share + u128::from(margin) >= u128::from(ELEVATED - 20) {
                 raise(State::Elevated, why::COMPILING);
             }
         }
@@ -237,11 +213,13 @@ impl Controller {
         if let Some(last) = self.last {
             let ms = s.now_ms.saturating_sub(last.now_ms);
             // (Looks closer than 50 ms give no slope worth the name.)
-            if ms >= 50 {
+            if s.local_budget == 0 || last.local_budget == 0 {
+                self.slope = 0.0;
+            } else if ms >= 50 {
                 let now = (s.local_used as f64 - last.local_used as f64) * 1000.0 / ms as f64;
                 self.slope = self.slope * 0.7 + now * 0.3;
             }
-            if last.local_budget != 0 && s.local_budget + CUT <= last.local_budget {
+            if s.local_budget != 0 && last.local_budget.saturating_sub(s.local_budget) >= CUT {
                 cut = true;
                 self.cuts += 1;
             }
@@ -298,15 +276,6 @@ pub(crate) fn current() -> State {
     State::from_u8(STATE.load(Ordering::Relaxed))
 }
 
-/// The budget the layer is given of the system's `budget` in the current
-/// state.
-pub(crate) fn effective(budget: u64) -> u64 {
-    match current().budget_percent() {
-        100 => budget,
-        percent => budget / 100 * percent,
-    }
-}
-
 /// What a look left: the state, why, the slope, and the counts.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Reading {
@@ -359,8 +328,7 @@ pub(crate) mod notify {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-    use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
-    #[cfg(test)]
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_FAILED, WAIT_OBJECT_0};
     use windows::Win32::System::Threading::SetEvent;
     use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
@@ -385,8 +353,8 @@ pub(crate) mod notify {
         let event = match unsafe { CreateEventW(None, false, false, None) } {
             Ok(event) => event,
             Err(error) => {
-                tracing::warn!(%error, "AMRE: no event for the budget notice; the engine does not start");
-                return;
+                tracing::warn!(%error, "AMRE: no event for the budget notice; using polling");
+                HANDLE::default()
             }
         };
         let raw = event.0 as usize;
@@ -396,49 +364,77 @@ pub(crate) mod notify {
             Err(error) => {
                 tracing::warn!(%error, "AMRE: its thread could not be started");
                 // SAFETY: the event made above, used by nothing.
+                if !event.is_invalid() {
+                    let _ = unsafe { CloseHandle(event) };
+                }
+            }
+        }
+    }
+
+    /// Requests cancellation on a fatal path without waiting for the worker,
+    /// which may be inside DXGI or writing telemetry.
+    pub(crate) fn cancel() {
+        STOP.store(true, Ordering::Release);
+        if let Ok(running) = RUNNING.try_lock()
+            && let Some(worker) = running.as_ref()
+        {
+            wake(worker);
+        }
+    }
+
+    fn wake((raw, thread): &(usize, std::thread::JoinHandle<()>)) {
+        let event = HANDLE(*raw as *mut _);
+        if !event.is_invalid() {
+            // SAFETY: held under RUNNING; the owner closes it only after join.
+            let _ = unsafe { SetEvent(event) };
+        }
+        thread.thread().unpark();
+    }
+
+    /// The normal title exit joins the worker before closing its handle.
+    pub(crate) fn stop() {
+        let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        STOP.store(true, Ordering::Release);
+        if let Some(worker) = running.take() {
+            wake(&worker);
+            let (raw, thread) = worker;
+            let _ = thread.join();
+            let event = HANDLE(raw as *mut _);
+            if !event.is_invalid() {
+                // SAFETY: the worker has joined and unregistered this event.
                 let _ = unsafe { CloseHandle(event) };
             }
         }
     }
 
-    /// Ends the thread and gives back what it registered and opened. The
-    /// run itself never calls it: the process ends under the thread, as
-    /// under every thread of this layer, and the system takes the event
-    /// and the registration back with it. Built for the test that holds
-    /// the way out to work; an embedder with an orderly end would call it.
-    #[cfg(test)]
-    pub(crate) fn stop() {
-        let Some((raw, thread)) = RUNNING.lock().unwrap_or_else(|e| e.into_inner()).take() else {
-            return;
-        };
-        STOP.store(true, Ordering::Release);
-        let event = HANDLE(raw as *mut _);
-        // SAFETY: the event is open until the thread, which we join, is gone.
-        unsafe {
-            let _ = SetEvent(event);
-        }
-        let _ = thread.join();
-        // SAFETY: the thread that waited on it has ended.
-        let _ = unsafe { CloseHandle(event) };
-    }
-
     fn run(event: HANDLE) {
         // The host is made by the time the first sweep runs; without one
         // (a run that executes nothing) there is nothing to register with.
-        let cookie = crate::host::host_made().and_then(|host| host.budget_notice(event));
+        let host = crate::host::host_made();
+        let cookie = host.filter(|_| !event.is_invalid()).and_then(|host| host.budget_notice(event));
         REGISTERED.store(if cookie.is_some() { 1 } else { 2 }, Ordering::Relaxed);
         if cookie.is_none() {
             tracing::info!("AMRE: no budget notice from the system; the budget is looked at once a second");
         }
-        loop {
-            // SAFETY: our event, open until `stop` has joined this thread.
-            let woke = unsafe { WaitForSingleObject(event, POLL_MS) };
-            if STOP.load(Ordering::Acquire) {
-                break;
+        let mut listen = cookie.is_some();
+        while !STOP.load(Ordering::Acquire) {
+            let noticed = if listen {
+                // SAFETY: the owning thread retains the registered event through join.
+                let result = unsafe { WaitForSingleObject(event, POLL_MS) };
+                if result == WAIT_FAILED {
+                    listen = false;
+                    tracing::warn!("AMRE: budget notification wait failed; using polling");
+                }
+                result == WAIT_OBJECT_0
+            } else {
+                std::thread::park_timeout(std::time::Duration::from_millis(u64::from(POLL_MS)));
+                false
+            };
+            if !STOP.load(Ordering::Acquire) {
+                crate::amre::telemetry::look(noticed);
             }
-            crate::amre::telemetry::look(woke == WAIT_OBJECT_0);
         }
-        if let (Some(cookie), Some(host)) = (cookie, crate::host::host_made()) {
+        if let (Some(cookie), Some(host)) = (cookie, host) {
             host.budget_notice_end(cookie);
         }
     }
@@ -623,16 +619,27 @@ mod tests {
     }
 
     #[test]
-    fn the_budget_given_never_exceeds_the_systems_and_falls_with_the_state() {
-        let all = [State::Normal, State::Elevated, State::Recovery, State::High, State::Critical];
-        for s in all {
-            assert!(s.budget_percent() <= 100 && s.budget_percent() >= 90);
-        }
-        assert!(State::Critical.budget_percent() < State::High.budget_percent());
-        assert!(State::High.budget_percent() < State::Elevated.budget_percent());
-        assert!(!State::Normal.trims() && !State::Elevated.trims() && !State::Recovery.trims());
-        assert!(State::High.trims() && State::Critical.trims());
-        assert!(!State::Recovery.holds_speculation() && State::Elevated.holds_speculation());
+    fn zero_or_missing_samples_do_not_create_cuts_or_growth() {
+        let mut c = Controller::new();
+        c.step(card(1000, 7100, 7200));
+        c.step(card(2000, 0, 0));
+        c.step(card(3000, 1000, 7200));
+        assert_eq!(c.cuts, 0);
+        assert_eq!(c.slope(), 0.0);
+        assert_eq!(hold(&mut c, 4000, 20, 1000, 7200), State::Normal);
+    }
+
+    #[test]
+    fn extreme_usage_and_budget_do_not_overflow() {
+        let mut c = Controller::new();
+        let mut sample = card(1000, 0, 0);
+        sample.local_used = u64::MAX;
+        sample.local_budget = 1;
+        assert_eq!(c.step(sample), State::Critical);
+        sample.now_ms += 1000;
+        sample.local_budget = u64::MAX;
+        c.step(sample);
+        assert_eq!(c.cuts, 0);
     }
 
     #[test]

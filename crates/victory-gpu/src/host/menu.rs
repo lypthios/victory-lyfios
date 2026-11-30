@@ -300,7 +300,7 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_JOIN_PARTS", label: "JOIN PARTS", values: &[("8", "8"), ("", "1 (OFF)")], live: false },
     Item { var: "VICTORY_ASYNC_SUBMIT", label: "ASYNC SUBMIT (FRAME GEN WITHOUT THIN)", values: UNSET_ON, live: false },
     // The local experiment (crate::amre): read once at the start, so a change restarts.
-    Item { var: "VICTORY_AMRE", label: "AMRE MEMORY ENGINE (EXPERIMENT)", values: &[("", "OFF"), ("observe", "OBSERVE"), ("adaptive", "ADAPTIVE")], live: false },
+    Item { var: "VICTORY_AMRE", label: "AMRE MEMORY ENGINE (EXPERIMENT)", values: &[("0", "OFF"), ("observe", "OBSERVE"), ("adaptive", "ADAPTIVE")], live: false },
 ];
 /// What the highlighted line does, in the three lines under the list (the more particular
 /// notes, such as [`ABOUT_NO_DLSS`], go first). Every setting has one
@@ -520,7 +520,7 @@ fn about_item(var: &str) -> [&'static str; 3] {
         ],
         "VICTORY_AMRE" => [
             "EXPERIMENT. OBSERVE: MEMORY NUMBERS ONLY (F3). ADAPTIVE:",
-            "ALSO HOLDS THE VIDEO MEMORY BUDGET LOWER UNDER PRESSURE.",
+            "CAN LIMIT OPTIONAL PREFETCH IF ENABLED AT LAUNCH.",
             "OFF: AS THE GAME RAN BEFORE. A CHANGE NEEDS A RESTART.",
         ],
         MFG => ABOUT_MFG,

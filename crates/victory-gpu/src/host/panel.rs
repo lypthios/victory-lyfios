@@ -580,8 +580,10 @@ impl Panel {
         let pc = self.sample(1e3 / ms.max(0.001), host);
         self.lines = text(&c, ms, self.worst, cost, pc, self.output, host);
         // AMRE's lines (`VICTORY_AMRE`; none when it is off), above the legend.
-        let legend = self.lines.len().saturating_sub(1);
-        self.lines.splice(legend..legend, crate::amre::panel_lines());
+        if crate::amre::observing() {
+            let legend = self.lines.len().saturating_sub(1);
+            self.lines.splice(legend..legend, crate::amre::panel_lines());
+        }
         self.changed = true;
         (self.since, self.frames, self.worst) = (now, 0, 0.0);
         self.cost = now.elapsed();

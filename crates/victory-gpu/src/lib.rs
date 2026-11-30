@@ -20,6 +20,15 @@ mod ahead;
 // The Adaptive Memory & Resource Engine (local experiment; `VICTORY_AMRE`).
 #[cfg(windows)]
 mod amre;
+
+/// Stops AMRE after the title main thread has returned.
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn stop_amre() {
+    if amre::observing() {
+        amre::budget::notify::stop();
+    }
+}
 #[cfg(windows)]
 mod alias_rt;
 #[cfg(windows)]

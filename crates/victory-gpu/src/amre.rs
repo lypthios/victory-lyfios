@@ -7,9 +7,7 @@
 //! `room`, `pool.rs`); AMRE reads their counters ([`telemetry`]), keeps a
 //! record of the host objects it is told of ([`ledger`]), turns the budget
 //! and the PC's memory into one pressure state ([`budget`]) and, in the
-//! adaptive mode only, feeds that state back through two existing doors:
-//! the budget every admission line is computed from
-//! (`Host::video_memory`) and the sweep's "pressured" trims.
+//! adaptive mode only, limits optional texture prefetch during pressure.
 //!
 //! `VICTORY_AMRE` is read once, like every switch of this crate:
 //! - unset or `0`: off. No thread, no file, no counter is touched; every
@@ -20,15 +18,8 @@
 //!
 //! The modules, each `VICTORY_AMRE_<NAME>=0|1` (read once; they only act
 //! in the adaptive mode):
-//! - `BUDGET` (default 1): the pressure state lowers the budget the layer
-//!   sees and asks the sweep for its pressured trims.
-//! - `DETILE` (default 0): a texture in write-watched memory is detiled
-//!   subresource by subresource, only those with written pages
-//!   ([`texplan`]).
-//! - `TRANSFER` (default 0): with `DETILE`, only the written
-//!   subresources' bytes are read out of title memory.
-//! - `CACHE` (default 0): detiled bytes kept in memory by content
-//!   ([`cache`]); nothing on disk.
+//! - `BUDGET` (default 0): limits optional texture prefetch during pressure.
+//! - DETILE, TRANSFER and CACHE are held out of runtime pending coherence work.
 //! - `PREDICT` (default 0, observational either way): [`predict`].
 //!
 //! `VICTORY_AMRE_LOG_DIR=<folder outside every source tree>`: a JSONL file
@@ -36,10 +27,12 @@
 //! is written.
 
 pub(crate) mod budget;
+#[cfg(test)]
 pub(crate) mod cache;
 pub(crate) mod ledger;
 pub(crate) mod predict;
 pub(crate) mod telemetry;
+#[cfg(test)]
 pub(crate) mod texplan;
 
 use std::sync::OnceLock;
@@ -83,9 +76,8 @@ pub(crate) struct Modules {
 }
 
 impl Modules {
-    /// The modules a mode and the module switches give. Only the adaptive
-    /// mode has any; `TRANSFER` needs `DETILE` (it reads what `DETILE` is
-    /// about to detile, and nothing else).
+    /// Only explicitly enabled policy can act. Keep the texture experiments
+    /// out of the runtime until their snapshot and identity contracts hold.
     pub(crate) fn resolve(mode: Mode, get: impl Fn(&str) -> Option<String>) -> Modules {
         let asked = |name: &str, default: bool| match get(name).as_deref().map(str::trim) {
             Some("1") => true,
@@ -93,12 +85,11 @@ impl Modules {
             _ => default,
         };
         let adaptive = mode == Mode::Adaptive;
-        let detile = adaptive && asked("VICTORY_AMRE_DETILE", false);
         Modules {
-            budget: adaptive && asked("VICTORY_AMRE_BUDGET", true),
-            detile,
-            transfer: detile && asked("VICTORY_AMRE_TRANSFER", false),
-            cache: adaptive && asked("VICTORY_AMRE_CACHE", false),
+            budget: adaptive && asked("VICTORY_AMRE_BUDGET", false),
+            detile: false,
+            transfer: false,
+            cache: false,
             predict: mode != Mode::Off && asked("VICTORY_AMRE_PREDICT", false),
         }
     }
@@ -153,23 +144,6 @@ pub(crate) fn tick() {
     STARTED.call_once(budget::notify::start);
 }
 
-/// The budget of the card's memory the layer's admission lines are computed
-/// from: `budget` itself unless the adaptive budget module holds it lower
-/// ([`budget::effective`]).
-pub(crate) fn effective_budget(budget: u64) -> u64 {
-    if !settings().modules.budget {
-        return budget;
-    }
-    budget::effective(budget)
-}
-
-/// Whether the sweep does its pressured trims (spare uploads, chunks,
-/// read-backs, send memory, spare linear buffers) although the PC's own
-/// memory is not short: the card's is ([`budget::State::High`] and above).
-pub(crate) fn trims_asked() -> bool {
-    settings().modules.budget && budget::current().trims()
-}
-
 /// Whether work that only pays off later (prefetch, textures made ahead)
 /// is held back: from [`budget::State::Elevated`] on.
 pub(crate) fn speculation_held() -> bool {
@@ -216,7 +190,7 @@ pub(crate) fn texture_let_go(serial: u64, flags: u32, bytes: u64, address: usize
     if !observing() {
         return;
     }
-    let until = crate::host::submissions().0 + crate::queue::queued();
+    let until = crate::host::submissions().0.saturating_add(crate::queue::queued());
     ledger::global().retire(texture_category(flags), serial, 1, until);
     predict::let_go(address, bytes);
 }
@@ -285,10 +259,7 @@ mod tests {
         assert!(!observing());
         let m = modules();
         assert!(!m.budget && !m.detile && !m.transfer && !m.cache && !m.predict);
-        for budget in [0, 1, 7 << 30, u64::MAX] {
-            assert_eq!(effective_budget(budget), budget);
-        }
-        assert!(!trims_asked() && !speculation_held());
+        assert!(!speculation_held());
         assert!(panel_lines().is_empty());
         // The ledger and the predictor are told nothing.
         let before = (ledger::global().totals(), predict::global().stats());
@@ -363,27 +334,11 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_starts_with_the_budget_module_alone() {
-        let m = Modules::resolve(Mode::Adaptive, none);
-        assert_eq!(m, Modules { budget: true, transfer: false, detile: false, cache: false, predict: false });
-    }
-
-    #[test]
-    fn each_module_is_switched_on_its_own() {
-        let only = |name: &'static str| move |asked: &str| (asked == name).then(|| "1".to_owned());
-        assert!(Modules::resolve(Mode::Adaptive, only("VICTORY_AMRE_DETILE")).detile);
-        assert!(Modules::resolve(Mode::Adaptive, only("VICTORY_AMRE_CACHE")).cache);
-        assert!(Modules::resolve(Mode::Adaptive, only("VICTORY_AMRE_PREDICT")).predict);
-        let off = |asked: &str| (asked == "VICTORY_AMRE_BUDGET").then(|| "0".to_owned());
-        assert!(!Modules::resolve(Mode::Adaptive, off).budget);
-    }
-
-    #[test]
-    fn the_partial_read_needs_the_partial_detile() {
-        let only_transfer = |asked: &str| (asked == "VICTORY_AMRE_TRANSFER").then(|| "1".to_owned());
-        assert!(!Modules::resolve(Mode::Adaptive, only_transfer).transfer);
-        let both = |asked: &str| matches!(asked, "VICTORY_AMRE_TRANSFER" | "VICTORY_AMRE_DETILE").then(|| "1".to_owned());
-        let m = Modules::resolve(Mode::Adaptive, both);
-        assert!(m.transfer && m.detile);
+    fn adaptive_requires_explicit_opt_in_and_cannot_activate_texture_experiments() {
+        let defaults = Modules::resolve(Mode::Adaptive, none);
+        assert_eq!(defaults, Modules { budget: false, transfer: false, detile: false, cache: false, predict: false });
+        let enabled = Modules::resolve(Mode::Adaptive, |_| Some("1".to_owned()));
+        assert_eq!(enabled, Modules { budget: true, predict: true, ..defaults });
+        assert!(!Modules::resolve(Mode::Adaptive, |_| Some("typo".to_owned())).budget);
     }
 }

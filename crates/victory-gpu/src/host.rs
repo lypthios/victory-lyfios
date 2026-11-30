@@ -928,13 +928,11 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
-    // AMRE (`VICTORY_AMRE`; nothing when off): its thread is started at the
-    // first sweep, and in the adaptive mode its pressure state asks for the
-    // trims below when the card's memory is short, not only the PC's.
+    // The AMRE observer starts at the first timed sweep, if enabled.
     crate::amre::tick();
     // (Every sweep: the send memory in use lately, which its trim keeps.)
     send::tick();
-    let pressured = crate::residency::pressured() || crate::amre::trims_asked();
+    let pressured = crate::residency::pressured();
     if pressured {
         if idle_reclaim() {
             crate::list::trim_idle(now);
@@ -17931,10 +17929,6 @@ impl Host {
         }
         // (`VICTORY_VRAM_BUDGET_MB`: no more than that is taken as the budget)
         let budget = vram_budget_cap().map_or(own.Budget, |cap| own.Budget.min(cap));
-        // (AMRE's adaptive budget module: a share of it under memory
-        // pressure, so that every line computed from it moves together.
-        // The budget itself with AMRE off, observing, or the state NORMAL.)
-        let budget = crate::amre::effective_budget(budget);
         Some([budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
     }
 

@@ -201,24 +201,6 @@ impl Cache {
 }
 
 /// The capacity asked for (`VICTORY_AMRE_CACHE_MB`, 16 to 2048; 256 without it).
-fn asked_capacity() -> u64 {
-    static ASKED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *ASKED.get_or_init(|| {
-        let mb = std::env::var("VICTORY_AMRE_CACHE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(256);
-        mb.clamp(16, 2048) << 20
-    })
-}
-
-/// The run's cache of detiled bytes.
-pub(crate) fn global() -> &'static Cache {
-    static CACHE: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| Cache::new(asked_capacity()))
-}
-
-/// The capacity a pressure state leaves of the one asked for: all of it
-/// while there is room, a quarter when memory is being watched, none when
-/// it is short (the cache is the PC's memory spent to save time: the
-/// first thing to give back).
 pub(crate) fn capacity_under(state: super::budget::State, asked: u64) -> u64 {
     use super::budget::State;
     match state {
@@ -229,16 +211,6 @@ pub(crate) fn capacity_under(state: super::budget::State, asked: u64) -> u64 {
 }
 
 /// The engine's look: the cache follows the pressure state.
-pub(crate) fn pressure(state: super::budget::State) {
-    if !super::modules().cache {
-        return;
-    }
-    static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
-    if LAST.swap(state as u64, Relaxed) != state as u64 {
-        global().set_capacity(capacity_under(state, asked_capacity()));
-    }
-}
-
 /// The cache on disk: a folder of files named by their keys. Built into
 /// tests only (see the module's note); the form is fixed here so that it
 /// is tested before anything real is ever written with it.
