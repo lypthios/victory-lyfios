@@ -2386,6 +2386,15 @@ fn hosted_with(
             KINDS[5].fetch_add(host.bytes, Relaxed);
         }
         KINDS[6].fetch_add(1, Relaxed);
+        // (AMRE's ledger and predictor; nothing when it is off.)
+        crate::amre::texture_made(
+            host.serial,
+            host.flags,
+            host.bytes,
+            host.aliased_rt.is_none() && host.tiled.is_none(),
+            r.host.gone.load(Relaxed),
+            std::ptr::from_ref(r) as usize,
+        );
         *made = Some((std::sync::Arc::new(host), None));
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
@@ -3514,6 +3523,7 @@ pub(crate) fn let_go_idle() {
             };
             if let Some((host, _)) = gone {
                 r.host.gone.store(true, Relaxed);
+                crate::amre::texture_let_go(host.serial, host.flags, host.bytes, at as usize);
                 KINDS[2].fetch_add(1, Relaxed);
                 KINDS[3].fetch_add(host.bytes, Relaxed);
                 STREAMED_OUT[0].fetch_add(1, Relaxed);
@@ -3661,6 +3671,7 @@ pub(crate) fn let_go_idle() {
         };
         if let Some((host, _)) = gone {
             r.host.gone.store(true, Relaxed);
+            crate::amre::texture_let_go(host.serial, host.flags, host.bytes, at as usize);
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
             went += 1;
@@ -4574,6 +4585,7 @@ fn slot_apply(victims: Vec<SlotVictim>, job: &SlotJob, again: bool) -> (u64, u64
         };
         match outcome {
             Some(Some((host, _))) => {
+                crate::amre::texture_let_go(host.serial, host.flags, host.bytes, at as usize);
                 KINDS[2].fetch_add(1, Relaxed);
                 KINDS[3].fetch_add(host.bytes, Relaxed);
                 SLOT_EVICT[0].fetch_add(1, Relaxed);
@@ -4884,6 +4896,17 @@ fn walk_textures(chunk: Option<usize>, mut each: impl FnMut(usize, &Resource)) {
     }
 }
 
+/// [`HOST_TEXTURES`] and [`KINDS`] as they are now, for AMRE's look.
+#[cfg(windows)]
+pub(crate) fn host_texture_numbers() -> [u64; 2] {
+    [0, 1].map(|i| HOST_TEXTURES[i].load(std::sync::atomic::Ordering::Relaxed))
+}
+
+#[cfg(windows)]
+pub(crate) fn kind_numbers() -> [u64; 7] {
+    std::array::from_fn(|i| KINDS[i].load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// Host textures alive (the title's and the twins) and the bytes the host
 /// gives them, for the memory line.
 #[cfg(windows)]
@@ -5008,6 +5031,7 @@ impl HostTexture {
 impl Drop for HostTexture {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;
+        crate::amre::texture_dropped(self.serial, self.flags);
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
         if self.filled {
