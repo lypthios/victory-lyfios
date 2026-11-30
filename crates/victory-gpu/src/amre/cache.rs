@@ -391,7 +391,7 @@ mod tests {
     fn a_source_that_changed_is_a_miss_not_the_old_bytes() {
         let c = Cache::new(64 * MIB);
         let mut source = vec![7u8; 4096];
-        c.put(key(&source), &[1; 64]);
+        c.put(key(&source), [1; 64]);
         source[100] = 8;
         assert!(c.get(&key(&source), 64).is_none(), "served for a source that changed");
         source[100] = 7;
@@ -421,15 +421,15 @@ mod tests {
     fn one_entry_never_takes_more_than_a_quarter() {
         let c = Cache::new(4 * MIB);
         assert!(!c.put(key(b"big"), vec![0u8; MIB as usize + 1]));
-        assert!(!c.put(key(b"none"), &[]));
+        assert!(!c.put(key(b"none"), Vec::new()));
         assert_eq!(c.stats().entries, 0);
     }
 
     #[test]
     fn putting_a_key_again_replaces_and_counts_its_bytes_once() {
         let c = Cache::new(64 * MIB);
-        c.put(key(b"k"), &[0; 100]);
-        c.put(key(b"k"), &[0; 300]);
+        c.put(key(b"k"), [0; 100]);
+        c.put(key(b"k"), [0; 300]);
         assert_eq!(c.stats().bytes, 300);
         assert!(c.invalidate(&key(b"k")));
         assert!(!c.invalidate(&key(b"k")));
@@ -439,7 +439,7 @@ mod tests {
     #[test]
     fn an_entry_of_another_length_is_dropped_not_served() {
         let c = Cache::new(64 * MIB);
-        c.put(key(b"k"), &[0; 100]);
+        c.put(key(b"k"), [0; 100]);
         assert!(c.get(&key(b"k"), 200).is_none());
         let s = c.stats();
         assert_eq!((s.corrupt, s.entries, s.bytes), (1, 0, 0));
@@ -459,9 +459,9 @@ mod tests {
         c.set_capacity(0);
         assert_eq!(c.stats().bytes, 0);
         // With no capacity nothing is kept.
-        assert!(!c.put(key(b"x"), &[0; 16]));
+        assert!(!c.put(key(b"x"), [0; 16]));
         c.set_capacity(8 * MIB);
-        assert!(c.put(key(b"x"), &[0; 16]));
+        assert!(c.put(key(b"x"), [0; 16]));
     }
 
     #[test]

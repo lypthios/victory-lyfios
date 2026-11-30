@@ -295,8 +295,8 @@ pub(crate) fn look(noticed: bool) {
         super::predict::tick(now_ms);
     }
     super::cache::pressure(reading.state);
-    let mut engine = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
-    let engine = engine.get_or_insert_with(|| Engine { started_ms: now_ms, frames_before: vec![0; BUCKETS], ..Engine::default() });
+    let mut guard = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = guard.get_or_insert_with(|| Engine { started_ms: now_ms, frames_before: vec![0; BUCKETS], ..Engine::default() });
     if engine.lines != 0 && now_ms < engine.last_line_ms + 1000 {
         return;
     }
@@ -540,6 +540,9 @@ pub(crate) fn look(noticed: bool) {
         alerts: budget::CRITICALS.load(Relaxed) + counted(T::AllocationRefused),
         fallbacks: counted(T::PlanFallback),
     };
+    // The file is written with the engine's state let go: the panel reads
+    // that state from the presenting thread and must not wait for a disk.
+    drop(guard);
     write_line(line);
 }
 

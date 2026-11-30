@@ -3523,7 +3523,7 @@ pub(crate) fn let_go_idle() {
             };
             if let Some((host, _)) = gone {
                 r.host.gone.store(true, Relaxed);
-                crate::amre::texture_let_go(host.serial, host.flags, host.bytes, at as usize);
+                crate::amre::texture_let_go(host.serial, host.flags, host.bytes, at);
                 KINDS[2].fetch_add(1, Relaxed);
                 KINDS[3].fetch_add(host.bytes, Relaxed);
                 STREAMED_OUT[0].fetch_add(1, Relaxed);
@@ -3671,7 +3671,7 @@ pub(crate) fn let_go_idle() {
         };
         if let Some((host, _)) = gone {
             r.host.gone.store(true, Relaxed);
-            crate::amre::texture_let_go(host.serial, host.flags, host.bytes, at as usize);
+            crate::amre::texture_let_go(host.serial, host.flags, host.bytes, at);
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
             went += 1;
@@ -4585,7 +4585,7 @@ fn slot_apply(victims: Vec<SlotVictim>, job: &SlotJob, again: bool) -> (u64, u64
         };
         match outcome {
             Some(Some((host, _))) => {
-                crate::amre::texture_let_go(host.serial, host.flags, host.bytes, at as usize);
+                crate::amre::texture_let_go(host.serial, host.flags, host.bytes, at);
                 KINDS[2].fetch_add(1, Relaxed);
                 KINDS[3].fetch_add(host.bytes, Relaxed);
                 SLOT_EVICT[0].fetch_add(1, Relaxed);
