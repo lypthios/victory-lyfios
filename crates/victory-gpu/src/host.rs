@@ -928,9 +928,13 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
+    // AMRE (`VICTORY_AMRE`; nothing when off): its thread is started at the
+    // first sweep, and in the adaptive mode its pressure state asks for the
+    // trims below when the card's memory is short, not only the PC's.
+    crate::amre::tick();
     // (Every sweep: the send memory in use lately, which its trim keeps.)
     send::tick();
-    let pressured = crate::residency::pressured();
+    let pressured = crate::residency::pressured() || crate::amre::trims_asked();
     if pressured {
         if idle_reclaim() {
             crate::list::trim_idle(now);
@@ -977,6 +981,24 @@ fn memory_now(video: Option<[u64; 4]>) {
         shared >> 20,
         breakdown
     );
+}
+
+/// What this file counts, for AMRE's look (`amre/telemetry.rs`): read where
+/// it lies, from AMRE's own thread. The locks of the retired objects'
+/// queues are taken one after the other, each for the length of a `len`.
+pub(crate) fn amre_numbers() -> crate::amre::telemetry::HostNumbers {
+    let get = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
+    crate::amre::telemetry::HostNumbers {
+        retiring: RETIRED.iter().map(|shard| shard.lock().unwrap_or_else(|e| e.into_inner()).len() as u64).sum(),
+        retired: [get(&RETIREMENTS[0]), get(&RETIREMENTS[1])],
+        resident: [get(&RESIDENT[0]), get(&RESIDENT[1]), get(&RESIDENT[2])],
+        card_clock: [get(&CARD_CLOCK_US[0]), get(&CARD_CLOCK_US[1]), get(&CARD_CLOCK_US[2])],
+        preparing: [get(&PREPARING[0]), get(&PREPARING[1]), get(&PREPARING[2]), get(&PREPARING[3])],
+        copy_back: [get(&COPY_BACK[0]), get(&COPY_BACK[1])],
+        sends: [get(&send::STATS[0]), get(&send::STATS[1])],
+        alive: std::array::from_fn(|i| get(&ALIVE[i])),
+        submissions: submissions(),
+    }
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -1437,6 +1459,7 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         // SAFETY: a plain query.
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
             text.push_str(&format!("; device removed: {e}"));
+            crate::amre::telemetry::device_removed(e.code().0);
             log_removal_context();
         }
         match host.log_messages() {
@@ -16763,6 +16786,8 @@ impl Host {
         frame: u64,
         video: bool,
     ) -> Option<bool> {
+        // (AMRE's frame times: one clock read a frame the title rendered; nothing when off.)
+        crate::amre::telemetry::frame();
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let base_view = crate::compose::view(&desc);
@@ -17906,7 +17931,35 @@ impl Host {
         }
         // (`VICTORY_VRAM_BUDGET_MB`: no more than that is taken as the budget)
         let budget = vram_budget_cap().map_or(own.Budget, |cap| own.Budget.min(cap));
+        // (AMRE's adaptive budget module: a share of it under memory
+        // pressure, so that every line computed from it moves together.
+        // The budget itself with AMRE off, observing, or the state NORMAL.)
+        let budget = crate::amre::effective_budget(budget);
         Some([budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
+    }
+
+    /// Asks the system to set `event` whenever it changes this process's
+    /// budget of the card's memory (AMRE's thread waits on it). The
+    /// registration's cookie; `None` without an adapter or when refused.
+    pub(crate) fn budget_notice(&self, event: HANDLE) -> Option<u32> {
+        let adapter = self.adapter.as_ref()?;
+        // SAFETY: a live adapter and an event the caller keeps open until
+        // `budget_notice_end` has been called with the cookie.
+        match unsafe { adapter.RegisterVideoMemoryBudgetChangeNotificationEvent(event) } {
+            Ok(cookie) => Some(cookie),
+            Err(error) => {
+                tracing::warn!(%error, "the system gives no notice of budget changes");
+                None
+            }
+        }
+    }
+
+    /// Ends [`Host::budget_notice`]'s registration.
+    pub(crate) fn budget_notice_end(&self, cookie: u32) {
+        if let Some(adapter) = self.adapter.as_ref() {
+            // SAFETY: a cookie this adapter gave.
+            unsafe { adapter.UnregisterVideoMemoryBudgetChangeNotification(cookie) };
+        }
     }
 
     /// Both of the system's memory groups for this process, in bytes: for

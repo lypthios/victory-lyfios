@@ -130,6 +130,12 @@ impl ReadBackPool {
 
 static READBACK_POOL: Mutex<ReadBackPool> = Mutex::new(ReadBackPool::new());
 static POOL_HITS: AtomicU64 = AtomicU64::new(0);
+
+/// Read-back buffers taken from the pool instead of made, since the start
+/// (for AMRE's panel line).
+pub(crate) fn pool_hits() -> u64 {
+    POOL_HITS.load(Ordering::Relaxed)
+}
 static POOL_MADE: AtomicU64 = AtomicU64::new(0);
 
 fn bucket_capacity(size: u64) -> Option<u64> {

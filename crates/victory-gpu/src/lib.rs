@@ -17,6 +17,9 @@
 
 #[cfg(windows)]
 mod ahead;
+// The Adaptive Memory & Resource Engine (local experiment; `VICTORY_AMRE`).
+#[cfg(windows)]
+mod amre;
 #[cfg(windows)]
 mod alias_rt;
 #[cfg(windows)]
