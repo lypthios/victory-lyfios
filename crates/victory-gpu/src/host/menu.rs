@@ -299,6 +299,8 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_THIN", label: "THIN LISTS", values: ON_UNSET, live: false },
     Item { var: "VICTORY_JOIN_PARTS", label: "JOIN PARTS", values: &[("8", "8"), ("", "1 (OFF)")], live: false },
     Item { var: "VICTORY_ASYNC_SUBMIT", label: "ASYNC SUBMIT (FRAME GEN WITHOUT THIN)", values: UNSET_ON, live: false },
+    // The local experiment (crate::amre): read once at the start, so a change restarts.
+    Item { var: "VICTORY_AMRE", label: "AMRE MEMORY ENGINE (EXPERIMENT)", values: &[("", "OFF"), ("observe", "OBSERVE"), ("adaptive", "ADAPTIVE")], live: false },
 ];
 /// What the highlighted line does, in the three lines under the list (the more particular
 /// notes, such as [`ABOUT_NO_DLSS`], go first). Every setting has one
@@ -515,6 +517,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "ON: WORK FOR THE CARD IS SENT FROM A THREAD OF OURS, IN",
             "ORDER. LETS FRAME GENERATION RUN WITH THIN LISTS OFF.",
             "",
+        ],
+        "VICTORY_AMRE" => [
+            "EXPERIMENT. OBSERVE: MEMORY NUMBERS ONLY (F3). ADAPTIVE:",
+            "ALSO HOLDS THE VIDEO MEMORY BUDGET LOWER UNDER PRESSURE.",
+            "OFF: AS THE GAME RAN BEFORE. A CHANGE NEEDS A RESTART.",
         ],
         MFG => ABOUT_MFG,
         FORCE_MFG => ABOUT_FORCE_MFG,
