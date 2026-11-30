@@ -2392,7 +2392,6 @@ fn hosted_with(
             host.flags,
             host.bytes,
             host.aliased_rt.is_none() && host.tiled.is_none(),
-            r.host.gone.load(Relaxed),
             std::ptr::from_ref(r) as usize,
         );
         *made = Some((std::sync::Arc::new(host), None));
@@ -3513,6 +3512,7 @@ pub(crate) fn let_go_idle() {
                 });
                 if free {
                     let Some(copy) = r.take_unmapped_host(&mut made) else { continue };
+                    crate::amre::texture_let_go(copy.0.serial, copy.0.flags, copy.0.bytes, at);
                     crate::texture::unstage(at as This);
                     r.host.wanted.store(u32::MAX, Relaxed);
                     r.host.used.store(0, Relaxed);
@@ -3523,7 +3523,6 @@ pub(crate) fn let_go_idle() {
             };
             if let Some((host, _)) = gone {
                 r.host.gone.store(true, Relaxed);
-                crate::amre::texture_let_go(host.serial, host.flags, host.bytes, at);
                 KINDS[2].fetch_add(1, Relaxed);
                 KINDS[3].fetch_add(host.bytes, Relaxed);
                 STREAMED_OUT[0].fetch_add(1, Relaxed);
@@ -3664,14 +3663,15 @@ pub(crate) fn let_go_idle() {
                 // to let go: a look cost 3 ms after a minute and 14 ms after
                 // 30 (issue #12). The next use stamps it under this lock.
                 r.host.used.store(0, Relaxed);
-                pressure_gone.or_else(|| made.take())
+                pressure_gone.or_else(|| made.take()).inspect(|(host, _)| {
+                    crate::amre::texture_let_go(host.serial, host.flags, host.bytes, at);
+                })
             } else {
                 None
             }
         };
         if let Some((host, _)) = gone {
             r.host.gone.store(true, Relaxed);
-            crate::amre::texture_let_go(host.serial, host.flags, host.bytes, at);
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
             went += 1;
@@ -4572,7 +4572,9 @@ fn slot_apply(victims: Vec<SlotVictim>, job: &SlotJob, again: bool) -> (u64, u64
                         r.host.wanted.store(u32::MAX, Relaxed);
                         r.host.used.store(0, Relaxed);
                         r.host.slot_evicted.store(crate::host::moment().max(1), Relaxed);
-                        made.take()
+                        made.take().inspect(|(host, _)| {
+                            crate::amre::texture_let_go(host.serial, host.flags, host.bytes, at);
+                        })
                     } else {
                         None
                     }
@@ -4585,7 +4587,6 @@ fn slot_apply(victims: Vec<SlotVictim>, job: &SlotJob, again: bool) -> (u64, u64
         };
         match outcome {
             Some(Some((host, _))) => {
-                crate::amre::texture_let_go(host.serial, host.flags, host.bytes, at);
                 KINDS[2].fetch_add(1, Relaxed);
                 KINDS[3].fetch_add(host.bytes, Relaxed);
                 SLOT_EVICT[0].fetch_add(1, Relaxed);
@@ -5527,6 +5528,7 @@ impl Drop for Resource {
             let address = std::ptr::from_ref::<Resource>(self) as usize;
             crate::texback::released(address);
             textures().remove(&address);
+            crate::amre::predict::released(address);
             if !fills(&self.desc) {
                 TARGET_TEXTURES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
@@ -5562,6 +5564,7 @@ impl Drop for Resource {
         // A running submission may still read the host copy (and a depth
         // texture's colour twin).
         if let Some((host, twin)) = made {
+            crate::amre::texture_retiring(host.serial, host.flags);
             crate::host::retire(host);
             if let Some(twin) = twin {
                 crate::host::retire(twin);

@@ -108,8 +108,8 @@ pub(crate) fn frame() {
         return;
     }
     let now = now_ns();
-    let last = FRAME_LAST_NS.swap(now, Relaxed);
-    if last == 0 {
+    let last = FRAME_LAST_NS.fetch_max(now, Relaxed);
+    if last == 0 || last >= now {
         return;
     }
     let us = now.saturating_sub(last) / 1000;

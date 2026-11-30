@@ -63,6 +63,8 @@ pub use victory_gpu::save_share;
 pub use victory_gpu::start_notice;
 #[cfg(windows)]
 pub use victory_gpu::reserve_upload_space;
+#[cfg(windows)]
+pub use victory_gpu::stop_amre;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::replay;
 

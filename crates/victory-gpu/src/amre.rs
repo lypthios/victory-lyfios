@@ -160,8 +160,8 @@ fn texture_category(flags: u32) -> ledger::Category {
 /// `resource.rs`: title texture `address` got a host copy (`serial`: the
 /// copy's own number, never given twice). `own_memory`: not an alias of
 /// the transient targets' pages nor a texture given its tiles on demand,
-/// whose memory other counts hold. `again`: it had one before that was let go.
-pub(crate) fn texture_made(serial: u64, flags: u32, bytes: u64, own_memory: bool, again: bool, address: usize) {
+/// whose memory other counts hold.
+pub(crate) fn texture_made(serial: u64, flags: u32, bytes: u64, own_memory: bool, address: usize) {
     if !observing() {
         return;
     }
@@ -179,20 +179,23 @@ pub(crate) fn texture_made(serial: u64, flags: u32, bytes: u64, own_memory: bool
         },
         crate::frame::current(),
     );
-    if again {
-        predict::made_again(address);
-    }
+    predict::made_again(address);
 }
 
 /// `resource.rs`: the sweep let that host copy go. It is memory until the
 /// submissions that may use it have finished and its last holder drops it.
 pub(crate) fn texture_let_go(serial: u64, flags: u32, bytes: u64, address: usize) {
+    texture_retiring(serial, flags);
+    predict::let_go(address, bytes);
+}
+
+/// A registered host copy can outlive the title resource that owned it.
+pub(crate) fn texture_retiring(serial: u64, flags: u32) {
     if !observing() {
         return;
     }
     let until = crate::host::submissions().0.saturating_add(crate::queue::queued());
     ledger::global().retire(texture_category(flags), serial, 1, until);
-    predict::let_go(address, bytes);
 }
 
 /// `resource.rs`: the host copy is dropped.
@@ -263,7 +266,7 @@ mod tests {
         assert!(panel_lines().is_empty());
         // The ledger and the predictor are told nothing.
         let before = (ledger::global().totals(), predict::global().stats());
-        texture_made(u64::MAX - 3, 0, 1 << 20, true, true, 0x1234_0000);
+        texture_made(u64::MAX - 3, 0, 1 << 20, true, 0x1234_0000);
         texture_used(u64::MAX - 3);
         texture_written(u64::MAX - 3);
         texture_uploaded(u64::MAX - 3);

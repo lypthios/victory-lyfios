@@ -471,6 +471,8 @@ mod tests {
         notify::start();
         notify::start();
         let began = std::time::Instant::now();
+        // Model the cancellation request from the device-removal path.
+        notify::cancel();
         notify::stop();
         assert!(began.elapsed() < std::time::Duration::from_millis(900), "the thread ended at a poll, not when told");
         // Stopped twice and late sweeps cannot restart the worker.

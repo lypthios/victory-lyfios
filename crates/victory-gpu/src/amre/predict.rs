@@ -67,6 +67,14 @@ pub(crate) struct Predictor {
 }
 
 impl Predictor {
+    fn forget(&mut self, key: u64) {
+        if let Some(known) = self.known.remove(&key)
+            && let Some((_, bytes, said)) = known.gone
+        {
+            Self::judge(&mut self.stats, said, false, bytes);
+        }
+    }
+
     /// A host copy of texture `key` (`bytes` of the card's memory) is let
     /// go at `now_ms`. What is said of it: back within the horizon or not.
     pub(crate) fn let_go(&mut self, key: u64, bytes: u64, now_ms: u64) -> bool {
@@ -208,6 +216,13 @@ pub(crate) fn made_again(address: usize) {
     global().0.lock().unwrap_or_else(|e| e.into_inner()).made(key_of(address), now);
 }
 
+/// Clear the old resource before its object address can identify another one.
+pub(crate) fn released(address: usize) {
+    if super::modules().predict {
+        global().0.lock().unwrap_or_else(|e| e.into_inner()).forget(key_of(address));
+    }
+}
+
 pub(crate) fn tick(now_ms: u64) {
     global().0.lock().unwrap_or_else(|e| e.into_inner()).tick(now_ms);
 }
@@ -217,6 +232,18 @@ mod tests {
     use super::*;
 
     const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn a_reused_address_starts_without_the_old_textures_history() {
+        let mut p = Predictor::default();
+        p.let_go(42, MIB, 0);
+        p.made(42, 100);
+        assert!(p.let_go(42, MIB, 200));
+        p.forget(42);
+        p.made(42, 400);
+        assert_eq!(p.stats().returns, 1);
+        assert!(!p.let_go(42, MIB, 500));
+    }
 
     #[test]
     fn a_texture_never_seen_is_not_said_to_come_back() {
