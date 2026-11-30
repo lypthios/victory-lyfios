@@ -210,7 +210,6 @@ pub(crate) fn capacity_under(state: super::budget::State, asked: u64) -> u64 {
     }
 }
 
-/// The engine's look: the cache follows the pressure state.
 /// The cache on disk: a folder of files named by their keys. Built into
 /// tests only (see the module's note); the form is fixed here so that it
 /// is tested before anything real is ever written with it.

@@ -1007,7 +1007,7 @@ pub(crate) fn load_mfg_from_menu() {
         println!("AMD's FSR 3 picked), the one thing it unlocks. A start with it on or ready loads it.");
         return;
     }
-    if let Some(dll) = mfg_dll() {
+    if let Some(dll) = mfg_dll(std::env::var_os("VICTORY_LOCAL_SDK_ONLY").is_some_and(|v| v == "1")) {
         load_mfg_dll(&dll);
     }
 }

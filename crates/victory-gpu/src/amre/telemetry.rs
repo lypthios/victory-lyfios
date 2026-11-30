@@ -45,10 +45,6 @@ pub(crate) enum T {
     /// A plan asked for that fell back to the whole texture, by reason
     /// ([`super::texplan::Fallback`]).
     PlanFallback,
-    /// The detile cache: found, not found, bytes served.
-    CacheHit,
-    CacheMiss,
-    CacheBytes,
     /// Failures told to AMRE: allocations refused, and the last HRESULT.
     AllocationRefused,
     LastAllocationHresult,
