@@ -565,6 +565,41 @@ fn fidelityfx_dir(here: &Path) -> Option<PathBuf> {
 }
 
 /// The lines `NAME=value` of the menu's file.
+/// What each of AMRE's memory profiles sets, where the F1 menu left a
+/// switch to the profile.
+///
+/// `compatible`: the engine only watches (numbers on F3), nothing acts:
+/// the layer as upstream's. `balanced`: what was reviewed and has run in
+/// played sessions (v0.2, v0.3): the budget controller with its governor of
+/// load bursts, the file-backed store's limit and cold tier, the shorter
+/// window for spare send memory. `experimental`: also what v0.4 tested
+/// without the game only: card copies without a CPU mirror until shaders
+/// write them, pool blocks sized by how short memory is, the texture queue
+/// that follows AMRE. Nothing the engine keeps locked is in any of them, and
+/// none touches a picture setting (DLSS, resolution, frame generation, rays).
+fn amre_profile(profile: &str) -> &'static [(&'static str, &'static str)] {
+    const BALANCED: &[(&str, &str)] = &[
+        ("VICTORY_AMRE", "adaptive"),
+        ("VICTORY_AMRE_BUDGET", "1"),
+        ("VICTORY_AMRE_VAULT", "1"),
+        ("VICTORY_AMRE_STAGING", "1"),
+    ];
+    const EXPERIMENTAL: &[(&str, &str)] = &[
+        ("VICTORY_AMRE", "adaptive"),
+        ("VICTORY_AMRE_BUDGET", "1"),
+        ("VICTORY_AMRE_VAULT", "1"),
+        ("VICTORY_AMRE_STAGING", "1"),
+        ("VICTORY_CARD_NO_MIRROR", "1"),
+        ("VICTORY_AMRE_POOLS", "1"),
+        ("VICTORY_TEXTURE_FAST_QUEUE", "1"),
+    ];
+    match profile {
+        "compatible" => &[("VICTORY_AMRE", "observe")],
+        "experimental" => EXPERIMENTAL,
+        _ => BALANCED,
+    }
+}
+
 fn parse_menu(text: &str) -> Vec<(String, String)> {
     text.lines()
         .filter_map(|l| l.split_once('='))
@@ -676,13 +711,6 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     // without both switches, `victory_gpu`'s `amre.rs`). The F1 menu's
     // AMRE line and `--set` come after this and win: `VICTORY_AMRE=0` or
     // `observe` there, or `VICTORY_AMRE_BUDGET=0`, turn it off again.
-    set("VICTORY_AMRE", "adaptive");
-    set("VICTORY_AMRE_BUDGET", "1");
-    // v0.3, each off again with `--set ...=0`: the file-backed store's limit
-    // and cold tier (acts on VICTORY_CARD_CPU_FILE's mirrors only), and the
-    // shorter window for spare send memory while the PC's memory is short.
-    set("VICTORY_AMRE_VAULT", "1");
-    set("VICTORY_AMRE_STAGING", "1");
     for (k, v) in menu.iter().filter(|(k, _)| !k.starts_with("VICTORY_MENU_")) {
         if k == "VICTORY_TEXTURE_ROOM_PERCENT" {
             s.remove("VICTORY_FRAMEGEN_ROOM_RESERVE");
@@ -692,6 +720,20 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         } else {
             s.insert(k.clone(), v.clone());
         }
+    }
+    // AMRE's memory profile (F1, AMRE: MEMORY PROFILE; `balanced` unless
+    // saved otherwise) names each switch the menu left to it: one the menu
+    // saved as ON or OFF stands, and `--set` below wins over both. The
+    // engine itself stays off without its switches (`victory_gpu`'s
+    // `amre.rs`), so `victory run` is as upstream's.
+    let profile = match s.get("VICTORY_AMRE_PROFILE").map(String::as_str) {
+        Some("compatible") => "compatible",
+        Some("experimental") => "experimental",
+        _ => "balanced",
+    };
+    s.insert("VICTORY_AMRE_PROFILE".to_owned(), profile.to_owned());
+    for (k, v) in amre_profile(profile) {
+        s.entry((*k).to_owned()).or_insert_with(|| (*v).to_owned());
     }
     for (k, v) in o.more.iter().filter_map(|m| m.split_once('=')) {
         if k.trim() == "VICTORY_TEXTURE_ROOM_PERCENT" {
@@ -2205,6 +2247,25 @@ VICTORY_MENU_S_RES=360
         assert_eq!((get("VICTORY_AMRE_VAULT"), get("VICTORY_AMRE_STAGING")), (Some("1"), Some("1")));
         // The locked prototypes are asked for by nothing.
         assert!(!s.keys().any(|k| matches!(k.as_str(), "VICTORY_AMRE_DETILE" | "VICTORY_AMRE_TRANSFER" | "VICTORY_AMRE_CACHE")));
+        assert_eq!(get("VICTORY_AMRE_PROFILE"), Some("balanced"));
+        assert!(!s.keys().any(|k| matches!(k.as_str(), "VICTORY_CARD_NO_MIRROR" | "VICTORY_AMRE_POOLS" | "VICTORY_TEXTURE_FAST_QUEUE")));
+        // F1: the experimental profile, with one of its parts turned off by
+        // name and one left to it.
+        let menu = [
+            ("VICTORY_AMRE_PROFILE".to_owned(), "experimental".to_owned()),
+            ("VICTORY_AMRE_POOLS".to_owned(), "0".to_owned()),
+            ("VICTORY_CARD_NO_MIRROR".to_owned(), String::new()),
+        ];
+        let (s, _) = settings(&o, &menu, None);
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert_eq!((get("VICTORY_AMRE"), get("VICTORY_CARD_NO_MIRROR")), (Some("adaptive"), Some("1")));
+        assert_eq!((get("VICTORY_AMRE_POOLS"), get("VICTORY_TEXTURE_FAST_QUEUE")), (Some("0"), Some("1")));
+        assert!(!s.keys().any(|k| matches!(k.as_str(), "VICTORY_AMRE_DETILE" | "VICTORY_AMRE_TRANSFER" | "VICTORY_AMRE_CACHE")));
+        // F1: the compatible profile only watches.
+        let menu = [("VICTORY_AMRE_PROFILE".to_owned(), "compatible".to_owned())];
+        let (s, _) = settings(&o, &menu, None);
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert_eq!((get("VICTORY_AMRE"), get("VICTORY_AMRE_BUDGET"), get("VICTORY_AMRE_VAULT")), (Some("observe"), None, None));
         // F1: AMRE MEMORY ENGINE, OFF.
         let menu = [("VICTORY_AMRE".to_owned(), "0".to_owned())];
         let (s, _) = settings(&o, &menu, None);

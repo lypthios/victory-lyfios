@@ -364,7 +364,20 @@ pub(crate) fn panel_lines() -> Vec<String> {
 }
 
 /// How many lines [`panel_lines`] gives: the panel's box is made that much taller.
-pub(crate) const PANEL_LINES: u32 = 6;
+pub(crate) const PANEL_LINES: u32 = 9;
+
+/// The memory profile `victory play` applied (`VICTORY_AMRE_PROFILE`: F1,
+/// AMRE: MEMORY PROFILE), for the panel; `CUSTOM` when the switches were
+/// set some other way. The engine reads the switches, not this name.
+pub(crate) fn profile() -> &'static str {
+    static NAME: OnceLock<&'static str> = OnceLock::new();
+    NAME.get_or_init(|| match std::env::var("VICTORY_AMRE_PROFILE").as_deref().map(str::trim) {
+        Ok("compatible") => "COMPATIBLE",
+        Ok("balanced") => "BALANCED",
+        Ok("experimental") => "EXPERIMENTAL",
+        _ => "CUSTOM",
+    })
+}
 
 #[cfg(test)]
 mod tests {
@@ -391,7 +404,7 @@ mod tests {
         assert!(panel_lines().is_empty());
         assert!(!trims_asked() && !speculation_held() && !keeps_idle(0x1234_0000, 1 << 20));
         reclaimed(1 << 30, true);
-        assert_eq!(telemetry::panel_lines(Mode::Off, m)[0], "AMRE: OFF");
+        assert_eq!(telemetry::panel_lines(Mode::Off, m)[0], "AMRE: OFF  PROFILE CUSTOM");
         // The ledger and the predictor are told nothing.
         let before = (ledger::global().totals(), predict::global().stats());
         texture_made(u64::MAX - 3, 0, 1 << 20, true, 0x1234_0000);

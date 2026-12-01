@@ -571,14 +571,43 @@ pub(crate) fn panel_lines(mode: super::Mode, modules: super::Modules) -> [String
         (super::Mode::Adaptive, false, _) => "OFF",
         _ => "WATCHING ONLY",
     };
+    let lazy = crate::shadow::LAZY_MIRRORS.each_ref().map(|n| n.load(Relaxed));
+    let queue = super::texqueue::numbers();
     [
-        format!("AMRE: {}", mode.name().to_uppercase()),
+        format!("AMRE: {}  PROFILE {}", mode.name().to_uppercase(), super::profile()),
         format!("MEMORY PRESSURE: {pressure}"),
         format!("BUDGET CONTROLLER: {controller}"),
+        // Since the start.
         format!("RECLAIMED: {} MB  EARLY {} MB", counted(T::Reclaimed) >> 20, counted(T::ReclaimedEarly) >> 20),
+        // Now.
         vault_line(super::vault::numbers()),
         format!("STAGING: {} MB  IN PLACE {} MB", crate::host::staging_spare_bytes() >> 20, crate::inplace::placed_bytes() >> 20),
+        lazy_line(crate::shadow::no_mirror(), lazy),
+        queue_line(modules.pools, crate::descriptor::host::texture_fast_queue_on(), queue.deferred, queue.promoted),
+        "PARTIAL DETILE: LOCKED  UPLOAD: LOCKED".to_owned(),
     ]
+}
+
+/// The line of the mirrors left out (`VICTORY_CARD_NO_MIRROR`), since the
+/// start: the bytes of copies made without one, and of those the bytes that
+/// got one later. Copies let go since are still counted, so this is what was
+/// not allocated, not what is saved now.
+pub(crate) fn lazy_line(on: bool, [_, bytes, _, late]: [u64; 4]) -> String {
+    if !on {
+        return "LAZY MIRRORS: OFF".to_owned();
+    }
+    format!("NO MIRROR: {} MB  MADE LATE {} MB", bytes >> 20, late >> 20)
+}
+
+/// The pools' and the texture queue's line: whether each follows AMRE, and
+/// since the start the speculative looks the queue put off and those it
+/// let through by age.
+pub(crate) fn queue_line(pools: bool, queue: bool, deferred: u64, promoted: u64) -> String {
+    let pools = if pools { "ON" } else { "OFF" };
+    if !queue {
+        return format!("POOLS: {pools}  TEX QUEUE: OFF");
+    }
+    format!("POOLS: {pools}  QUEUE: OFF {deferred} AGED {promoted}")
 }
 
 /// The vault's line: the bytes in files now, of them out of the working set

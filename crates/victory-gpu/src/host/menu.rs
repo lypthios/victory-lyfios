@@ -220,8 +220,27 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_JOIN_PARTS", label: "JOIN PARTS", values: &[("8", "8"), ("", "1 (OFF)")], live: false },
     Item { var: "VICTORY_ASYNC_SUBMIT", label: "ASYNC SUBMIT (FRAME GEN WITHOUT THIN)", values: UNSET_ON, live: false },
     // The local experiment (crate::amre): read once at the start, so a change restarts.
-    Item { var: "VICTORY_AMRE", label: "AMRE MEMORY ENGINE (EXPERIMENT)", values: &[("0", "OFF"), ("observe", "OBSERVE"), ("adaptive", "ADAPTIVE")], live: false },
+    // AMRE MEMORY ENGINE (v0.4): every line is read once at the start, so a
+    // change needs SAVE AND RESTART. BY PROFILE: the memory profile decides
+    // (`victory play`); ON and OFF stand whatever the profile is.
+    Item { var: "VICTORY_AMRE_PROFILE", label: "AMRE: MEMORY PROFILE", values: &[("balanced", "BALANCED"), ("compatible", "COMPATIBLE"), ("experimental", "EXPERIMENTAL")], live: false },
+    Item { var: "VICTORY_AMRE", label: "AMRE: MODE", values: &[("", "BY PROFILE"), ("adaptive", "ADAPTIVE"), ("observe", "OBSERVE"), ("0", "OFF")], live: false },
+    Item { var: "VICTORY_AMRE_BUDGET", label: "AMRE: BUDGET AND LOAD GOVERNOR", values: &[("", "BY PROFILE"), ("1", "ON"), ("0", "OFF")], live: false },
+    Item { var: "VICTORY_CARD_NO_MIRROR", label: "AMRE: LAZY CPU MIRRORS", values: &[("", "BY PROFILE"), ("1", "ON"), ("0", "OFF")], live: false },
+    Item { var: "VICTORY_AMRE_POOLS", label: "AMRE: ADAPTIVE POOLS", values: &[("", "BY PROFILE"), ("1", "ON"), ("0", "OFF")], live: false },
+    Item { var: "VICTORY_AMRE_STAGING", label: "AMRE: ADAPTIVE STAGING", values: &[("", "BY PROFILE"), ("1", "ON"), ("0", "OFF")], live: false },
+    Item { var: "VICTORY_AMRE_VAULT", label: "AMRE: SSD COLD TIER", values: &[("", "BY PROFILE"), ("1", "ON"), ("0", "OFF")], live: false },
+    Item { var: "VICTORY_TEXTURE_FAST_QUEUE", label: "AMRE: TEXTURE PRIORITY QUEUE", values: &[("", "BY PROFILE"), ("1", "ON"), ("0", "OFF")], live: false },
+    Item { var: "VICTORY_PROCESS_HEAPS", label: "AMRE: MEMORY DIAGNOSTICS (LOG)", values: UNSET_ON, live: false },
+    // Locked in the engine (`crate::amre::Modules::resolve`): shown, with one
+    // value, so that nobody looks for a switch that is not there.
+    Item { var: "VICTORY_AMRE_DETILE", label: "AMRE: INCREMENTAL DETILING", values: LOCKED, live: false },
+    Item { var: "VICTORY_AMRE_TRANSFER", label: "AMRE: PARTIAL TEXTURE UPLOAD", values: LOCKED, live: false },
+    Item { var: "VICTORY_AMRE_CACHE", label: "AMRE: PERSISTENT RESOURCE CACHE", values: LOCKED, live: false },
 ];
+
+/// A line of AMRE's the engine keeps locked: one value, nothing to pick.
+const LOCKED: &[(&str, &str)] = &[("", "LOCKED (NOT AVAILABLE)")];
 
 fn about_item(var: &str) -> [&'static str; 3] {
     match var {
@@ -436,10 +455,55 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "ORDER. LETS FRAME GENERATION RUN WITH THIN LISTS OFF.",
             "",
         ],
+        "VICTORY_AMRE_PROFILE" => [
+            "COMPATIBLE: AMRE ONLY WATCHES. BALANCED: THE REVIEWED PARTS",
+            "ACT. EXPERIMENTAL: ALSO LAZY MIRRORS, POOLS AND THE QUEUE,",
+            "TESTED WITHOUT THE GAME ONLY. NEEDS SAVE AND RESTART.",
+        ],
         "VICTORY_AMRE" => [
-            "EXPERIMENT. OBSERVE: MEMORY NUMBERS ONLY (F3). ADAPTIVE:",
-            "CAN LIMIT OPTIONAL PREFETCH IF ENABLED AT LAUNCH.",
-            "OFF: AS THE GAME RAN BEFORE. A CHANGE NEEDS A RESTART.",
+            "OBSERVE: MEMORY NUMBERS ONLY (F3). ADAPTIVE: THE PARTS",
+            "TURNED ON BELOW MAY ACT. OFF: AS THE GAME RAN BEFORE.",
+            "NEEDS SAVE AND RESTART.",
+        ],
+        "VICTORY_AMRE_BUDGET" => [
+            "GIVES SPARE MEMORY BACK EARLY WHEN THE PC RUNS SHORT, AND",
+            "HOLDS BACK WHILE THE GAME LOADS A SCENE (ONE SWITCH FOR",
+            "BOTH). ADAPTIVE MODE ONLY. NEEDS SAVE AND RESTART.",
+        ],
+        "VICTORY_CARD_NO_MIRROR" => [
+            "A COPY ON THE CARD GETS ITS SECOND COPY IN PC MEMORY ONLY",
+            "WHEN A SHADER WRITES IT. LESS RAM; NOT YET PLAYED WITH.",
+            "NEEDS SAVE AND RESTART.",
+        ],
+        "VICTORY_AMRE_POOLS" => [
+            "SMALLER MEMORY BLOCKS FOR BUFFERS WHEN THE PC RUNS SHORT:",
+            "LESS HELD AFTER A SCENE LOADS, MORE BLOCKS MADE. ADAPTIVE",
+            "MODE ONLY. NEEDS SAVE AND RESTART.",
+        ],
+        "VICTORY_AMRE_STAGING" => [
+            "SPARE UPLOAD MEMORY IS KEPT FOR A SHORTER TIME WHEN THE PC",
+            "RUNS SHORT. ADAPTIVE MODE ONLY.",
+            "NEEDS SAVE AND RESTART.",
+        ],
+        "VICTORY_AMRE_VAULT" => [
+            "COPIES KEPT IN FILES ON THE SSD LEAVE RAM WHILE IDLE AND",
+            "THE PC RUNS SHORT; A LIMIT OF 20 GB. ADAPTIVE MODE ONLY.",
+            "NEEDS SAVE AND RESTART.",
+        ],
+        "VICTORY_TEXTURE_FAST_QUEUE" => [
+            "TEXTURES NOT YET ON THE CARD GO BEFORE SECOND LOOKS AT",
+            "ONES THAT ARE; SECOND LOOKS WAIT WHEN THE PC RUNS SHORT.",
+            "NOT YET PLAYED WITH. NEEDS SAVE AND RESTART.",
+        ],
+        "VICTORY_PROCESS_HEAPS" => [
+            "WRITES WHAT THE PROCESS HEAPS HOLD TO THE LOG, TO NAME",
+            "MEMORY NOTHING ELSE NAMES. SLOWS THE LOG'S MEMORY LINE.",
+            "NEEDS SAVE AND RESTART.",
+        ],
+        "VICTORY_AMRE_DETILE" | "VICTORY_AMRE_TRANSFER" | "VICTORY_AMRE_CACHE" => [
+            "LOCKED IN THIS VERSION: IT PASSES ITS TESTS WITHOUT THE",
+            "GAME, AND STAYS OFF UNTIL A PLAYED SESSION IS MEASURED.",
+            "",
         ],
         MFG => ABOUT_MFG,
         FORCE_MFG => ABOUT_FORCE_MFG,
