@@ -84,7 +84,14 @@ pub(crate) struct Census {
     pub(crate) image: u64,
     /// The largest regions at host addresses: address, bytes, kind.
     pub(crate) biggest: Vec<(usize, u64, Kind)>,
+    /// Private bytes at host addresses by the region's size ([`SIZES`]).
+    pub(crate) by_size: [u64; 4],
 }
+
+/// The lines between [`Census::by_size`]'s classes: regions under 1 MiB
+/// (heaps' segments, stacks), under 16 MiB, under 64 MiB, and from there up
+/// (the blocks pools and the card's driver make).
+const SIZES: [u64; 3] = [1 << 20, 16 << 20, 64 << 20];
 
 /// Sorts committed `regions` by owner; `in_title` says whether an address
 /// is the title's (a console address).
@@ -95,7 +102,10 @@ pub(crate) fn tally(regions: impl IntoIterator<Item = Region>, in_title: impl Fn
         let title = r.kind != Kind::Image && in_title(r.base);
         match (r.kind, title) {
             (Kind::Private, true) => c.private[0] += r.size,
-            (Kind::Private, false) => c.private[1] += r.size,
+            (Kind::Private, false) => {
+                c.private[1] += r.size;
+                c.by_size[SIZES.partition_point(|&line| line <= r.size)] += r.size;
+            }
             (Kind::Mapped, true) => c.mapped[0] += r.size,
             (Kind::Mapped, false) => c.mapped[1] += r.size,
             (Kind::Image, _) => c.image += r.size,
@@ -235,6 +245,17 @@ fn log() {
     let ours = shader_bytes + translated_bytes + copies[1] + heap[1];
     let found = census.private[0] + census.mapped[0] + ours;
     let seen = census.private[0] + census.private[1] + census.mapped[0] + mapped_other;
+    // AMRE v0.3. On this layer's cards a byte of the card's memory in use, of
+    // its own or shared, is a byte of this process's private commit at a host
+    // address, in the working set or not (`what_each_heap_kind_costs_the_process`
+    // measures it: 512 MB of buffers of any heap kind, 513-525 MB private).
+    // The host copies of title memory are buffers in that memory, and the
+    // sections' pages at console addresses are not private bytes at all: so
+    // the private bytes are named again here, by the title's private pages,
+    // our own heaps' counters and the card's two groups, each once.
+    let [card, shared] = crate::host::host_made().and_then(|h| h.video_memory_groups()).map_or([0; 2], |g| [g[0][1], g[1][1]]);
+    let by_card = census.private[0] + shader_bytes + translated_bytes + heap[1] + card + shared;
+    let by_size = census.by_size.map(mb);
     let heaps = if std::env::var_os("VICTORY_PROCESS_HEAPS").is_some_and(|v| v != "0") {
         let (allocated, committed, n) = heaps();
         format!(
@@ -260,7 +281,7 @@ fn log() {
          containers {} ({} MB), translated shaders {} ({} MB host code), host copies of title memory {} ({} MB), XMem \
          heap blocks {} ({} MB); the pipeline library file {} MB, last save {} MB, {} MB let go from memory | in the \
          PC's memory shared with the card: staging of textures {} MB, upload buffers held by lists {} ({} MB) | named \
-         {} MB, unnamed {} MB of the private bytes; largest at host addresses: {}{heaps}",
+         {} MB, unnamed {} MB of the private bytes; largest at host addresses: {}{heaps} | with the card's memory as the          commit it is (its own {} MB, shared {} MB; the host copies are in these, the sections' pages are not private): {}          MB of the private bytes left unnamed; private at host addresses by region size: {} MB under 1 MiB, {} MB under          16 MiB, {} MB under 64 MiB, {} MB in larger ones",
         mb(private),
         mb(working),
         mb(seen),
@@ -292,6 +313,13 @@ fn log() {
         mb(found),
         mb(private.saturating_sub(found)),
         if biggest.is_empty() { "none".to_owned() } else { biggest.join(", ") },
+        mb(card),
+        mb(shared),
+        mb(private.saturating_sub(by_card)),
+        by_size[0],
+        by_size[1],
+        by_size[2],
+        by_size[3],
     );
 }
 
@@ -321,6 +349,9 @@ mod tests {
         assert_eq!(c.mapped, [20, 40]);
         assert_eq!(c.image, 110, "an image is an image wherever it lies");
         assert_eq!(c.regions, 6);
+        assert_eq!(c.by_size, [30, 0, 0, 0], "private at host addresses alone, by size");
+        let sized = tally([region(1 << 41, 1 << 20, Kind::Private), region(1 << 42, 64 << 20, Kind::Private), region(1 << 43, (1 << 20) - 1, Kind::Private)], |_| false);
+        assert_eq!(sized.by_size, [(1 << 20) - 1, 1 << 20, 0, 64 << 20]);
     }
 
     #[test]
@@ -332,6 +363,50 @@ mod tests {
         assert_eq!(sizes[0], 29);
         let inside = tally([region(0x10, 1 << 30, Kind::Private)], |_| true);
         assert!(inside.biggest.is_empty(), "the title's own are not asked about");
+    }
+
+    /// AMRE v0.3, phase A: what a buffer of each D3D12 heap kind costs this
+    /// process in private commit, in working set and in committed pages found
+    /// by address, and the PC in commit. It says whether the card's own
+    /// memory (which our counters name as VRAM, not as process memory) is
+    /// behind the process memory line's "unnamed" private bytes.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn what_each_heap_kind_costs_the_process() {
+        const EACH: u64 = 8 << 20;
+        const COUNT: usize = 64;
+        let host = crate::host::host().expect("requires a hardware D3D12 adapter");
+        let look = || {
+            let (working, private) = process_memory();
+            let c = tally(committed_regions(), |at| at < HOST);
+            let (_, commit_left) = system_memory();
+            let card = host.video_memory_groups().map_or([0; 2], |g| [g[0][1], g[1][1]]);
+            [private, working, c.private[1], c.mapped[1], commit_left, card[0], card[1]].map(|b| (b >> 20) as i64)
+        };
+        let measure = |name: &str, make: &dyn Fn() -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, *mut u8)>| {
+            let before = look();
+            let made: Vec<_> = (0..COUNT).filter_map(|_| make()).collect();
+            for (_, data) in &made {
+                if !data.is_null() {
+                    // SAFETY: a live mapping of EACH bytes, written a byte a page.
+                    unsafe { (0..EACH as usize).step_by(4096).for_each(|at| data.add(at).write_volatile(1)) };
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let after = look();
+            let d: Vec<i64> = (0..7).map(|i| after[i] - before[i]).collect();
+            eprintln!(
+                "{name}: {} MB made in {} buffers; private {:+} MB, working set {:+} MB, found private at host addresses {:+} MB, \
+                 mapped {:+} MB, the PC's commit left {:+} MB, card used {:+} MB, shared used {:+} MB",
+                (made.len() as u64 * EACH) >> 20, made.len(), d[0], d[1], d[2], d[3], d[4], d[5], d[6]
+            );
+            drop(made);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        };
+        measure("card (DEFAULT)", &|| host.uav_buffer_now(EACH).map(|b| (b, std::ptr::null_mut())));
+        measure("shared (CUSTOM L0, write-back)", &|| host.shared_buffer_own(EACH));
+        measure("upload (UPLOAD)", &|| host.upload_buffer_own(EACH));
+        measure("card the CPU maps (GPU_UPLOAD)", &|| host.mapped_card_buffer(EACH, true));
     }
 
     #[test]
