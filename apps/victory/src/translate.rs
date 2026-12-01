@@ -541,6 +541,20 @@ fn precompile_visits_each_source_once_and_singletons_stay_on_the_caller() {
 
 /// `precompile`'s progress: the file being worked on out of all of them, and the bytes of
 /// the files before it out of all their bytes.
+/// Whether progress is also said as launchers of the VIctory lineage read it
+/// (`  <seconds> s  <n> shaders`, the DexNom fork's `warm`): set when the
+/// pre-cache was started the way they start it.
+static LAUNCHER_PROGRESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn launcher_progress() {
+    LAUNCHER_PROGRESS.store(true, Ordering::Relaxed);
+}
+
+/// The line such a launcher takes its progress from.
+fn launcher_line(shaders: usize, secs: f64) -> String {
+    format!("{:>5.0} s  {shaders} shaders", secs)
+}
+
 fn progress_line(shaders: usize, at: (usize, usize, u64, u64), secs: f64) -> String {
     let (file, files, bytes_before, total_bytes) = at;
     format!(
@@ -594,6 +608,9 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                     let n = done.fetch_add(1, Ordering::Relaxed) + 1;
                     if n.is_multiple_of(1000) {
                         println!("{}", progress_line(n, at, started.elapsed().as_secs_f64()));
+                        if LAUNCHER_PROGRESS.load(Ordering::Relaxed) {
+                            println!("{}", launcher_line(n, started.elapsed().as_secs_f64()));
+                        }
                     }
                 }
                 Err(why) => {
@@ -1148,6 +1165,17 @@ mod tests {
         let unknown: Result<(), String> =
             super::contain_panic(|| std::panic::panic_any(17_u32));
         assert_eq!(unknown, Err("translation panicked: non-string panic".to_owned()));
+    }
+
+    /// What XSEmu's parser for this lineage's `warm` matches: `^ *(\d+) s  (\d+) shaders$`.
+    #[test]
+    fn the_launchers_line_is_seconds_then_shaders() {
+        assert_eq!(super::launcher_line(26000, 173.4), "  173 s  26000 shaders");
+        assert_eq!(super::launcher_line(2000, 0.2), "    0 s  2000 shaders");
+        let line = super::launcher_line(88313, 12345.0);
+        let (secs, rest) = line.trim_start().split_once(" s  ").unwrap();
+        assert!(secs.chars().all(|c| c.is_ascii_digit()));
+        assert_eq!(rest, "88313 shaders");
     }
 
     #[test]

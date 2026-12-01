@@ -424,6 +424,11 @@ enum Command {
     /// driver or the card changes; `VICTORY_WARM_BAD=0` tries those again too.
     #[cfg(windows)]
     Warm {
+        /// The title's folder, as launchers of the VIctory lineage pass it
+        /// (`victory warm --jobs N <folder>`): with it this is `preload` of
+        /// that folder, every shader translated and then the pipelines
+        /// made. Without it, the pipelines of what is translated already.
+        paths: Vec<PathBuf>,
         /// Processes at once (default: two thirds of the logical cores).
         #[arg(long)]
         jobs: Option<usize>,
@@ -631,6 +636,20 @@ fn main() -> Result<()> {
             }
             Cli::parse_from(args)
         }
+        // The same launcher's pre-cache: `victory warm --jobs N <folder>`. This fork's `warm`
+        // took no folder and stopped there with "unexpected argument"; with one it is the whole
+        // preparation (`preload`), in the folders `play` will use, and it says how far it is in
+        // the words that launcher reads.
+        Command::Warm { paths, jobs, limit: None, again: false, used, these: None } if !paths.is_empty() => {
+            if play::launcher_start(|name| std::env::var_os(name), std::env::vars_os().map(|(name, _)| name))
+                && let Some(home) = play::launcher_home(std::env::var_os("VICTORY_DATA_DIR").as_deref())
+            {
+                // SAFETY: called before any other thread is started.
+                unsafe { std::env::set_var("VICTORY_HOME", home) };
+            }
+            translate::launcher_progress();
+            Cli { command: Command::Preload { paths: paths.clone(), jobs: *jobs, used: *used, all: false } }
+        }
         _ => cli,
     };
     // Play puts its settings into the environment and names its log file
@@ -725,7 +744,8 @@ fn main() -> Result<()> {
             translate::precompile(paths, jobs.map(NonZeroUsize::get))
         }
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        // (With a folder it was made a `preload` above.)
+        Command::Warm { paths: _, jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
         #[cfg(windows)]
         Command::Preload { paths, jobs, used, all } => {
             // The launcher and the F1 menu's restart pass it as a switch.
@@ -910,6 +930,25 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
 
 #[cfg(test)]
 mod tests {
+    /// What XSEmu runs for a runner added from a repository: its pre-cache
+    /// (`warm --jobs N <game folder>`) and its start. Both must parse.
+    #[test]
+    fn a_launchers_pre_cache_and_start_are_understood() {
+        use super::{Cli, Command};
+        use clap::Parser;
+        let cli = Cli::try_parse_from(["victory", "warm", "--jobs", "12", "D:/games/title"]).unwrap();
+        match cli.command {
+            Command::Warm { paths, jobs, limit: None, again: false, used: false, these: None } => {
+                assert_eq!(paths, [std::path::PathBuf::from("D:/games/title")]);
+                assert_eq!(jobs, Some(12));
+            }
+            _ => panic!("not a warm"),
+        }
+        // Without a folder it is the warm it always was.
+        assert!(matches!(Cli::try_parse_from(["victory", "warm"]).unwrap().command, Command::Warm { paths, .. } if paths.is_empty()));
+        assert!(Cli::try_parse_from(["victory", "run", "D:/games/title/game.exe", "--execute", "--console", "series-s"]).is_ok());
+    }
+
     use super::{Cli, Command};
     use clap::Parser;
 
