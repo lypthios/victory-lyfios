@@ -3902,17 +3902,14 @@ fn free_all_spares() -> u64 {
     ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
     ALIVE[3].fetch_sub(count, Ordering::Relaxed);
     ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
-    let mut uploads = Vec::new();
-    for spare in &UPLOAD_SPARE {
-        let mut spare = spare.lock().unwrap_or_else(|e| e.into_inner());
-        bytes += spare.bytes;
-        spare.bytes = 0;
-        spare.low = 0;
-        uploads.extend(std::mem::take(&mut spare.kept));
-    }
-    // Freed outside the locks.
     drop(chunks);
-    drop(uploads);
+    // Give the pages back before retrying, without allocating a new vector
+    // to collect the spares. Release each pool's buffers outside its lock.
+    for pool in &UPLOAD_SPARE {
+        let uploads = pool.lock().unwrap_or_else(|e| e.into_inner()).trim_to(0);
+        bytes += uploads.iter().map(|(_, size)| *size).sum::<u64>();
+        drop(uploads);
+    }
     bytes
 }
 
