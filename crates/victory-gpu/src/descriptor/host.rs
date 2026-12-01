@@ -1647,6 +1647,15 @@ pub(crate) fn due_index() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_DUE_INDEX"))
 }
 
+/// Whether the texture pass prioritizes un-uploaded slots ahead of speculative
+/// rechecks, gates catch-up/cap scaling on `critical_commit` instead of ordinary
+/// RAM pressure, and fast-fails `texture::unchanged` with a 48 KiB fingerprint
+/// (`VICTORY_TEXTURE_FAST_QUEUE=1`; off by default).
+pub(crate) fn texture_fast_queue_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_TEXTURE_FAST_QUEUE"))
+}
+
 /// Which global census bucket (`c[2]`, `c[3]`, `c[5]`) an [`Entry`] contributes
 /// to, independent of the query frame:
 /// - `Some(0)` -> `c[2]` (waiting for memory: `!mapped && !again && looks > 0`)
@@ -2228,13 +2237,27 @@ impl Due {
     /// [`Due::order`], and beside it what [`TextureQueue::checked`] said of
     /// each when they were taken.
     fn ordered(self, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
-        self.ordered_with(max, |index| crate::sampled::sampled_lately(index, 60) == Some(true))
+        self.ordered_with_mode(
+            max,
+            |index| crate::sampled::sampled_lately(index, 60) == Some(true),
+            texture_fast_queue_on(),
+        )
     }
 
+    #[cfg(test)]
     fn ordered_with(
         self,
         max: usize,
+        hot_slot: impl FnMut(u32) -> bool,
+    ) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
+        self.ordered_with_mode(max, hot_slot, false)
+    }
+
+    fn ordered_with_mode(
+        self,
+        max: usize,
         mut hot_slot: impl FnMut(u32) -> bool,
+        fast_queue: bool,
     ) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
         if max == 0 {
             return (Vec::new(), Vec::new());
@@ -2272,6 +2295,21 @@ impl Due {
             hot.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
             order.extend(hot);
             known.resize(order.len(), None);
+        }
+
+        // With `VICTORY_TEXTURE_FAST_QUEUE=1`, defer speculative rechecks of
+        // already-uploaded textures (`checked_pos != NO_CHECKED`) behind both
+        // un-uploaded retries (`again`) and never-uploaded `fresh` slots.
+        let mut rechecks: Vec<(u32, u64, u32)> = Vec::new();
+        if fast_queue {
+            again.retain(|&entry| {
+                if entry.2 != NO_CHECKED {
+                    rechecks.push(entry);
+                    false
+                } else {
+                    true
+                }
+            });
         }
 
         let need = max - order.len();
@@ -2324,6 +2362,19 @@ impl Due {
             }
         }
         known.resize(order.len(), None);
+
+        let need = max - order.len();
+        if need > 0 && !rechecks.is_empty() {
+            if rechecks.len() > need {
+                rechecks.select_nth_unstable_by_key(need, |e| std::cmp::Reverse(e.1));
+                rechecks.truncate(need);
+            }
+            rechecks.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+            for &(index, write, checked_pos) in &rechecks {
+                order.push((index, write));
+                known.push(Some(checked[checked_pos as usize]));
+            }
+        }
         (order, known)
     }
 }
@@ -12161,6 +12212,38 @@ mod view_limit_tests {
             }
             assert!(bad.is_empty(), "unexpected D3D12 heap validation errors: {bad:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod fast_queue_tests {
+    use super::{Due, NO_CHECKED};
+
+    #[test]
+    fn fast_queue_serves_fresh_uploads_before_speculative_rechecks() {
+        let mut due = Due::with_capacity(3, 2, 2);
+        let checked_a = (0x1000, 0x20000, 0x1111, 0, 1);
+        let checked_b = (0x2000, 0x20000, 0x2222, 1, 2);
+        due.checked.push(checked_a);
+        due.checked.push(checked_b);
+        due.again.push((10, 500, 0));
+        due.again.push((11, 400, 1));
+        due.again.push((12, 300, NO_CHECKED));
+        due.fresh.push((20, 200));
+        due.fresh.push((21, 100));
+
+        let legacy = Due {
+            again: due.again.clone(),
+            fresh: due.fresh.clone(),
+            checked: due.checked.clone(),
+        };
+        let (leg_order, leg_known) = legacy.ordered_with_mode(4, |_| false, false);
+        assert_eq!(leg_order, vec![(10, 500), (11, 400), (12, 300), (20, 200)]);
+        assert_eq!(leg_known, vec![Some(checked_a), Some(checked_b), None, None]);
+
+        let (fast_order, fast_known) = due.ordered_with_mode(4, |_| false, true);
+        assert_eq!(fast_order, vec![(12, 300), (20, 200), (21, 100), (10, 500)]);
+        assert_eq!(fast_known, vec![None, None, None, Some(checked_a)]);
     }
 }
 

@@ -181,6 +181,8 @@ pub(crate) static BY_MODE: [std::sync::atomic::AtomicU64; 28] = [const { std::sy
 #[derive(Default)]
 struct Last {
     hash: Option<Digest>,
+    /// 48 KiB sampled fingerprint of the bytes that produced `hash` (`0` when unset).
+    quick_fp: u64,
     asked: u64,
     /// The frame a partly mapped texture was last read in.
     partial: Option<u64>,
@@ -2212,8 +2214,11 @@ impl Staging {
     /// The host copy holds what the staging buffer was filled from
     /// ([`unchanged`]).
     fn note_held(&self) {
-        let hash = self.last.lock().unwrap_or_else(|e| e.into_inner()).hash;
-        *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = hash.map(|hash| (self.first, hash));
+        let (hash, quick_fp) = {
+            let last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+            (last.hash, last.quick_fp)
+        };
+        *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = hash.map(|hash| (self.first, hash, quick_fp));
     }
 
     /// Detiles the texture memory into the staging buffer if it changed
@@ -2394,6 +2399,7 @@ impl Staging {
                         return false;
                     }
                     last.hash = Some(hash);
+                    last.quick_fp = quick_print_if_fast(bytes);
                     found_blind(last);
                     self.detile(bytes);
                 }
@@ -2452,6 +2458,7 @@ impl Staging {
                     return false;
                 }
                 last.hash = Some(hash);
+                last.quick_fp = quick_print_if_fast(read);
                 if read.iter().all(|&b| b == 0) {
                     return false;
                 }
@@ -2480,6 +2487,7 @@ impl Staging {
                     return size;
                 }
                 last.hash = Some(hash);
+                last.quick_fp = quick_print_if_fast(tiled);
                 found_blind(last);
                 self.detile(tiled);
                 #[cfg(feature = "diagnostics")]
@@ -2497,6 +2505,7 @@ impl Staging {
             return size;
         }
         last.hash = Some(hash);
+        last.quick_fp = quick_print_if_fast(tiled);
         found_blind(last);
         self.detile(tiled);
         #[cfg(feature = "diagnostics")]
@@ -2520,6 +2529,7 @@ impl Staging {
             let hash = digest(read);
             if last.hash != Some(hash) {
                 last.hash = Some(hash);
+                last.quick_fp = quick_print_if_fast(read);
                 self.detile(read);
             }
             true
@@ -2553,6 +2563,7 @@ impl Staging {
             let hash = digest(read);
             if last.hash != Some(hash) {
                 last.hash = Some(hash);
+                last.quick_fp = quick_print_if_fast(read);
                 self.detile(read);
                 changed = true;
             }
@@ -2586,6 +2597,7 @@ impl Staging {
             }
             if got != 0 {
                 last.hash = Some(digest(read));
+                last.quick_fp = quick_print_if_fast(read);
                 self.detile(read);
             }
             got
@@ -2829,7 +2841,7 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
     let Some(copy) = crate::resource::made_copy(resource) else {
         return false;
     };
-    let Some((from, held)) = *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) else {
+    let Some((from, held, saved_fp)) = *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) else {
         return false;
     };
     let Some((memory, desc)) = crate::resource::texture_memory(resource) else {
@@ -2843,12 +2855,69 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
         return false;
     }
     let size = layout.bytes_from(from) as usize;
+    let fast_queue = crate::descriptor::host::texture_fast_queue_on();
+    if fast_queue
+        && saved_fp != 0
+        && !full_fingerprint()
+        && size > QUICK_FP_MIN
+        && fingerprint(memory as u64, size as u64) != saved_fp
+    {
+        return false;
+    }
     with_read(size, |read| {
         if crate::host::read_there(memory, read) == 0 {
             return false;
         }
-        digest(read) == held
+        if digest(read) == held {
+            if fast_queue && saved_fp == 0 && !full_fingerprint() && size > QUICK_FP_MIN {
+                let fp = quick_print_slice(read);
+                if fp != 0 {
+                    let mut holds = copy.holds.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some((cur_from, cur_held, cur_fp)) = holds.as_mut()
+                        && *cur_from == from
+                        && *cur_held == held
+                        && *cur_fp == 0
+                    {
+                        *cur_fp = fp;
+                    }
+                }
+            }
+            true
+        } else {
+            false
+        }
     })
+}
+
+const QUICK_FP_WINDOW: usize = 16 << 10;
+const QUICK_FP_MIN: usize = 3 * QUICK_FP_WINDOW;
+
+/// Same 3×16 KiB sampled fingerprint formula as [`fingerprint`] (start,
+/// page-aligned middle, and end windows), computed directly on an already-read
+/// slice without extra syscalls. Returns `0` for textures `<= 48 KiB`.
+fn quick_print_slice(bytes: &[u8]) -> u64 {
+    let len = bytes.len();
+    if len <= QUICK_FP_MIN {
+        return 0;
+    }
+    let mut print = 0u128;
+    let mut take = |from: usize| {
+        print = print.rotate_left(37) ^ digest(&bytes[from..from + QUICK_FP_WINDOW]).0;
+    };
+    take(0);
+    take((len / 2) & !0xfff);
+    take(len - QUICK_FP_WINDOW);
+    let first = (print as u64 ^ (print >> 64) as u64).to_le_bytes();
+    u64::from_le_bytes(first) | 1
+}
+
+#[inline]
+fn quick_print_if_fast(bytes: &[u8]) -> u64 {
+    if crate::descriptor::host::texture_fast_queue_on() && !full_fingerprint() && bytes.len() > QUICK_FP_MIN {
+        quick_print_slice(bytes)
+    } else {
+        0
+    }
 }
 
 /// Where the levels from `first` on of a title texture are: address and
@@ -4267,5 +4336,33 @@ mod spare_linear_tests {
         let all = SPARE_LINEAR.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(all.1, 0, "bytes stayed after the trim");
         assert!(all.0.values().all(Vec::is_empty), "buffers stayed after the trim");
+    }
+}
+
+#[cfg(test)]
+mod quick_print_tests {
+    use super::{QUICK_FP_MIN, quick_print_slice};
+
+    #[test]
+    fn quick_print_slice_detects_window_changes_and_skips_small_buffers() {
+        assert_eq!(quick_print_slice(&[0u8; QUICK_FP_MIN]), 0);
+        let mut buf = vec![0x5Au8; QUICK_FP_MIN + 8192];
+        let fp0 = quick_print_slice(&buf);
+        assert_ne!(fp0, 0);
+        assert_eq!(fp0 & 1, 1);
+        assert_eq!(quick_print_slice(&buf), fp0);
+
+        buf[17] ^= 0xFF;
+        assert_ne!(quick_print_slice(&buf), fp0);
+        buf[17] ^= 0xFF;
+
+        let mid = (buf.len() / 2) & !0xfff;
+        buf[mid + 33] ^= 0xFF;
+        assert_ne!(quick_print_slice(&buf), fp0);
+        buf[mid + 33] ^= 0xFF;
+
+        let end = buf.len() - 1;
+        buf[end] ^= 0xFF;
+        assert_ne!(quick_print_slice(&buf), fp0);
     }
 }

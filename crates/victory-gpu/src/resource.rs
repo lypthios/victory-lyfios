@@ -1459,10 +1459,11 @@ pub(crate) struct HostTexture {
     _overflow_tiles: Option<crate::alias_rt::OverflowLease>,
 }
 
-/// What a host copy was filled with last: the first level of it and the
-/// hash of the title memory it was read from.
+/// What a host copy was filled with last: the first level of it, the full
+/// hash of the title memory it was read from, and its 48 KiB sampled
+/// fingerprint (`0` when unset; used by `VICTORY_TEXTURE_FAST_QUEUE=1`).
 #[cfg(windows)]
-pub(crate) type Holds = std::sync::Mutex<Option<(u32, crate::texture::Digest)>>;
+pub(crate) type Holds = std::sync::Mutex<Option<(u32, crate::texture::Digest, u64)>>;
 
 /// [`HostTexture::serial`] of the last one made.
 #[cfg(windows)]
@@ -5863,7 +5864,7 @@ pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
 /// which bytes (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Digest)> {
-    *made_copy(resource)?.holds.lock().unwrap_or_else(|e| e.into_inner())
+    made_copy(resource)?.holds.lock().unwrap_or_else(|e| e.into_inner()).map(|(first, hash, _)| (first, hash))
 }
 
 /// Whether views placed over a title texture the host copied into read
