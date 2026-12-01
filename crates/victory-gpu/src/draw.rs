@@ -4260,8 +4260,10 @@ impl State {
         // With `VICTORY_TEXTURE_FAST_QUEUE=1`, allow time-cap / catch-up scaling
         // whenever VRAM has room and OS commit headroom is not critical (keeping
         // `prefetch_limit` on `pressured` so byte/commit admission stays conservative).
-        let fast_queue = crate::descriptor::host::texture_fast_queue_on();
-        let cap_pressured = if fast_queue { crate::residency::critical_commit() } else { pressured };
+        // With AMRE's budget module acting as well, by its state instead of
+        // that shortcut (`amre::texqueue::cap_held`); without the switch,
+        // `pressured` as before.
+        let cap_pressured = crate::amre::texqueue::pass_cap_held(pressured);
         let vram_budget = memory.map(|[budget, ..]| budget);
         // With `VICTORY_DUE_INDEX=1` and `VICTORY_TEXSPK_PASS_MS` set, skip the
         // queue prep and due snapshot when this frame's pass time ceiling is

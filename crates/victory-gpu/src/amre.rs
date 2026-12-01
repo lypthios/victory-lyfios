@@ -38,6 +38,7 @@ pub(crate) mod cache;
 pub(crate) mod ledger;
 pub(crate) mod predict;
 pub(crate) mod telemetry;
+pub(crate) mod texqueue;
 pub(crate) mod vault;
 #[cfg(test)]
 pub(crate) mod texplan;

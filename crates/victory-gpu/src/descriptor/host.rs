@@ -1649,7 +1649,8 @@ pub(crate) fn due_index() -> bool {
 
 /// Whether the texture pass prioritizes un-uploaded slots ahead of speculative
 /// rechecks, gates catch-up/cap scaling on `critical_commit` instead of ordinary
-/// RAM pressure, and fast-fails `texture::unchanged` with a 48 KiB fingerprint
+/// RAM pressure (with AMRE's budget module acting, both by AMRE's state:
+/// [`crate::amre::texqueue`]), and fast-fails `texture::unchanged` with a 48 KiB fingerprint
 /// (`VICTORY_TEXTURE_FAST_QUEUE=1`; off by default).
 pub(crate) fn texture_fast_queue_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1845,6 +1846,7 @@ impl DueBuckets {
                     if let Some(&checked) = checked_map.get(&e.index) {
                         let pos = due.checked.len() as u32;
                         due.checked.push(checked);
+                        due.overdue.push(frame.saturating_sub(e.due).min(u64::from(u32::MAX)) as u32);
                         pos
                     } else {
                         NO_CHECKED
@@ -2114,6 +2116,7 @@ impl TextureQueue {
                         if let Some(&checked) = self.checked.get(&e.index) {
                             let pos = due.checked.len() as u32;
                             due.checked.push(checked);
+                            due.overdue.push(frame.saturating_sub(e.due).min(u64::from(u32::MAX)) as u32);
                             pos
                         } else {
                             NO_CHECKED
@@ -2208,12 +2211,16 @@ pub(crate) enum Told {
 
 /// The slots due, taken from the queue ([`TextureQueue::collect_due_and_census`]):
 /// `(slot, write, checked_pos_or_NO_CHECKED)` of those looked at before,
-/// `(slot, write)` of the others, and the side table of [`Checked`] records.
+/// `(slot, write)` of the others, and the side table of [`Checked`] records;
+/// beside each of those, the frames its slot is past the frame it was due
+/// from (0 for one woken early), which is all the queue knows of how long a
+/// second look has waited ([`crate::amre::texqueue`]).
 #[derive(Default)]
 struct Due {
     again: Vec<(u32, u64, u32)>,
     fresh: Vec<(u32, u64)>,
     checked: Vec<Checked>,
+    overdue: Vec<u32>,
 }
 
 const _: () = assert!(std::mem::size_of::<(u32, u64, u32)>() == 16);
@@ -2225,6 +2232,17 @@ impl Due {
             again: Vec::with_capacity(again),
             fresh: Vec::with_capacity(fresh),
             checked: Vec::with_capacity(checked),
+            overdue: Vec::with_capacity(checked),
+        }
+    }
+
+    /// What is due, by what [`crate::amre::texqueue::plan`] depends on.
+    fn depth(&self) -> crate::amre::texqueue::Depth {
+        let aged_after = crate::amre::texqueue::AGED_AFTER;
+        crate::amre::texqueue::Depth {
+            first: self.fresh.len() + self.again.len().saturating_sub(self.checked.len()),
+            aged: self.overdue.iter().filter(|&&frames| frames >= aged_after).count(),
+            oldest: self.overdue.iter().copied().max().unwrap_or(0),
         }
     }
 
@@ -2235,13 +2253,28 @@ impl Due {
     }
 
     /// [`Due::order`], and beside it what [`TextureQueue::checked`] said of
-    /// each when they were taken.
+    /// each when they were taken. The plan is the pass's
+    /// ([`crate::amre::texqueue::pass_plan`]: the order as before unless
+    /// `VICTORY_TEXTURE_FAST_QUEUE=1`), and the ordering is counted while
+    /// AMRE runs.
     fn ordered(self, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
-        self.ordered_with_mode(
-            max,
-            |index| crate::sampled::sampled_lately(index, 60) == Some(true),
-            texture_fast_queue_on(),
-        )
+        use crate::amre::texqueue;
+        let counting = texqueue::counting();
+        let mut measured = None;
+        let plan = texqueue::pass_plan(max, || *measured.insert(self.depth()));
+        if counting && measured.is_none() {
+            measured = Some(self.depth());
+        }
+        let (order, known, mut tally) =
+            self.ordered_by(max, |index| crate::sampled::sampled_lately(index, 60) == Some(true), &plan);
+        if counting {
+            if let Some(depth) = measured {
+                tally.aged = depth.aged as u64;
+                tally.oldest = u64::from(depth.oldest);
+            }
+            texqueue::note(&tally);
+        }
+        (order, known)
     }
 
     #[cfg(test)]
@@ -2250,22 +2283,56 @@ impl Due {
         max: usize,
         hot_slot: impl FnMut(u32) -> bool,
     ) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
-        self.ordered_with_mode(max, hot_slot, false)
+        let (order, known, _) = self.ordered_by(max, hot_slot, &crate::amre::texqueue::Plan::AS_BEFORE);
+        (order, known)
     }
 
-    fn ordered_with_mode(
+    /// The order of `plan` ([`crate::amre::texqueue`]), and what it did by
+    /// class. With [`crate::amre::texqueue::Plan::AS_BEFORE`] no step
+    /// below that the plans added runs.
+    fn ordered_by(
         self,
         max: usize,
         mut hot_slot: impl FnMut(u32) -> bool,
-        fast_queue: bool,
-    ) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
+        plan: &crate::amre::texqueue::Plan,
+    ) -> (Vec<(u32, u64)>, Vec<Option<Checked>>, crate::amre::texqueue::Tally) {
+        use crate::amre::texqueue::{FRESH, HOT, RECHECK, RETRY};
+        let mut tally = crate::amre::texqueue::Tally::default();
         if max == 0 {
-            return (Vec::new(), Vec::new());
+            return (Vec::new(), Vec::new(), tally);
         }
-        let Due { mut again, mut fresh, checked } = self;
+        let Due { mut again, mut fresh, checked, overdue } = self;
+        let (retries, fresh_due) = (again.len().saturating_sub(checked.len()), fresh.len());
+        tally.depth[RECHECK] = checked.len() as u64;
         let cap = (again.len() + fresh.len()).min(max);
         let mut order: Vec<(u32, u64)> = Vec::with_capacity(cap);
         let mut known: Vec<Option<Checked>> = Vec::with_capacity(cap);
+
+        // The plan's reserved share: the second looks that have waited
+        // `plan.aged_after` frames past their due frame, the longest
+        // waiting first, ahead of everything. Those past the share wait
+        // with the other second looks, ahead of them.
+        let waited = |pos: u32| overdue.get(pos as usize).copied().unwrap_or(0);
+        let mut late: Vec<(u32, u64, u32)> = Vec::new();
+        if plan.promoted > 0 {
+            again.retain(|&entry| {
+                if entry.2 != NO_CHECKED && waited(entry.2) >= plan.aged_after {
+                    late.push(entry);
+                    false
+                } else {
+                    true
+                }
+            });
+            late.sort_unstable_by_key(|e| (std::cmp::Reverse(waited(e.2)), std::cmp::Reverse(e.1)));
+            let head = plan.promoted.min(late.len()).min(max);
+            for &(index, write, checked_pos) in &late[..head] {
+                order.push((index, write));
+                known.push(Some(checked[checked_pos as usize]));
+            }
+            late.drain(..head);
+            tally.promoted = head as u64;
+            tally.served[RECHECK] = head as u64;
+        }
 
         // Missing or un-uploaded textures that shaders sampled recently go
         // first so speculative fingerprint rechecks (`FLAG_CHECKED`) never
@@ -2287,12 +2354,19 @@ impl Due {
                 true
             }
         });
+        tally.depth[HOT] = hot.len() as u64;
+        tally.depth[FRESH] = fresh.len() as u64;
+        // (Of the hot ones, those that were not fresh were retries.)
+        tally.depth[RETRY] = (retries + fresh_due).saturating_sub(hot.len() + fresh.len()) as u64;
         if !hot.is_empty() {
-            if hot.len() > max {
-                hot.select_nth_unstable_by_key(max, |e| std::cmp::Reverse(e.1));
-                hot.truncate(max);
+            // (All of `max` unless the plan's reserved share took places.)
+            let room = max - order.len();
+            if hot.len() > room {
+                hot.select_nth_unstable_by_key(room, |e| std::cmp::Reverse(e.1));
+                hot.truncate(room);
             }
             hot.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+            tally.served[HOT] = hot.len() as u64;
             order.extend(hot);
             known.resize(order.len(), None);
         }
@@ -2301,7 +2375,7 @@ impl Due {
         // already-uploaded textures (`checked_pos != NO_CHECKED`) behind both
         // un-uploaded retries (`again`) and never-uploaded `fresh` slots.
         let mut rechecks: Vec<(u32, u64, u32)> = Vec::new();
-        if fast_queue {
+        if plan.splits() {
             again.retain(|&entry| {
                 if entry.2 != NO_CHECKED {
                     rechecks.push(entry);
@@ -2323,8 +2397,10 @@ impl Due {
             for &(index, write, checked_pos) in &again {
                 order.push((index, write));
                 known.push((checked_pos != NO_CHECKED).then(|| checked[checked_pos as usize]));
+                tally.served[if checked_pos != NO_CHECKED { RECHECK } else { RETRY }] += 1;
             }
         }
+        let before_fresh = order.len();
 
         let need = max - order.len();
         if need > 0 && !fresh.is_empty() {
@@ -2362,8 +2438,21 @@ impl Due {
             }
         }
         known.resize(order.len(), None);
+        tally.served[FRESH] = (order.len() - before_fresh) as u64;
 
-        let need = max - order.len();
+        // The second looks behind the first uploads: as many as the plan
+        // lets a pass take (all that fit, with the switch alone), the aged
+        // ones the reserved share had no place for first.
+        let mut need = (max - order.len()).min(plan.speculative);
+        if need > 0 && !late.is_empty() {
+            late.truncate(need);
+            need -= late.len();
+            for &(index, write, checked_pos) in &late {
+                order.push((index, write));
+                known.push(Some(checked[checked_pos as usize]));
+            }
+            tally.served[RECHECK] += late.len() as u64;
+        }
         if need > 0 && !rechecks.is_empty() {
             if rechecks.len() > need {
                 rechecks.select_nth_unstable_by_key(need, |e| std::cmp::Reverse(e.1));
@@ -2374,9 +2463,40 @@ impl Due {
                 order.push((index, write));
                 known.push(Some(checked[checked_pos as usize]));
             }
+            tally.served[RECHECK] += rechecks.len() as u64;
         }
-        (order, known)
+        (order, known, tally)
     }
+}
+
+/// The order of made-up due slots under a plan, for the tests of
+/// [`crate::amre::texqueue`]: second looks as (slot, write, frames past
+/// due), retries and fresh slots as (slot, write). `plan` is given what
+/// [`Due::depth`] says of them. Each slot of the order comes with whether
+/// it is a second look.
+#[cfg(test)]
+pub(crate) fn order_for_tests(
+    rechecks: &[(u32, u64, u32)],
+    retries: &[(u32, u64)],
+    fresh: &[(u32, u64)],
+    max: usize,
+    hot_slot: impl FnMut(u32) -> bool,
+    plan: impl FnOnce(crate::amre::texqueue::Depth) -> crate::amre::texqueue::Plan,
+) -> (Vec<(u32, u64)>, Vec<bool>, crate::amre::texqueue::Tally) {
+    let mut due = Due::with_capacity(rechecks.len() + retries.len(), fresh.len(), rechecks.len());
+    for &(index, write, overdue) in rechecks {
+        due.again.push((index, write, due.checked.len() as u32));
+        due.checked.push((0x1000 * u64::from(index), 0x1000, u64::from(index) | 1, 1, 0));
+        due.overdue.push(overdue);
+    }
+    due.again.extend(retries.iter().map(|&(index, write)| (index, write, NO_CHECKED)));
+    due.fresh.extend_from_slice(fresh);
+    let depth = due.depth();
+    let plan = plan(depth);
+    let (order, known, mut tally) = due.ordered_by(max, hot_slot, &plan);
+    tally.aged = depth.aged as u64;
+    tally.oldest = u64::from(depth.oldest);
+    (order, known.iter().map(Option::is_some).collect(), tally)
 }
 
 impl TextureQueue {
@@ -12236,12 +12356,13 @@ mod fast_queue_tests {
             again: due.again.clone(),
             fresh: due.fresh.clone(),
             checked: due.checked.clone(),
+            overdue: due.overdue.clone(),
         };
-        let (leg_order, leg_known) = legacy.ordered_with_mode(4, |_| false, false);
+        let (leg_order, leg_known, _) = legacy.ordered_by(4, |_| false, &crate::amre::texqueue::Plan::AS_BEFORE);
         assert_eq!(leg_order, vec![(10, 500), (11, 400), (12, 300), (20, 200)]);
         assert_eq!(leg_known, vec![Some(checked_a), Some(checked_b), None, None]);
 
-        let (fast_order, fast_known) = due.ordered_with_mode(4, |_| false, true);
+        let (fast_order, fast_known, _) = due.ordered_by(4, |_| false, &crate::amre::texqueue::Plan::FIRST_UPLOADS);
         assert_eq!(fast_order, vec![(12, 300), (20, 200), (21, 100), (10, 500)]);
         assert_eq!(fast_known, vec![None, None, None, Some(checked_a)]);
     }
