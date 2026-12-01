@@ -16,11 +16,19 @@ pub struct CacheKey(blake3::Hash);
 
 impl CacheKey {
     pub fn new(converter: &dyn Converter, input: &[u8]) -> Self {
+        Self::new_parts(converter, &[input])
+    }
+
+    /// Hashes borrowed chunks as one input, without allocating a joined copy.
+    /// Chunk boundaries do not change the key, so existing entries stay usable.
+    pub fn new_parts(converter: &dyn Converter, input: &[&[u8]]) -> Self {
         let mut h = blake3::Hasher::new();
         h.update(converter.id().as_bytes());
         h.update(&[0]);
         h.update(&converter.version().to_le_bytes());
-        h.update(input);
+        for part in input {
+            h.update(part);
+        }
         CacheKey(h.finalize())
     }
 
@@ -298,6 +306,33 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!(std::fs::read(&a).unwrap(), b"ABC");
         assert_eq!(conv.runs.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn borrowed_parts_keep_existing_cache_keys_across_chunk_boundaries() {
+        let converter = Upper { version: 1, runs: AtomicUsize::new(0) };
+        let input: Vec<u8> = (0..4097).map(|i| (i % 251) as u8).collect();
+        let expected = CacheKey::new(&converter, &input);
+        // Pinned from the unchanged implementation on 5fabb46e.
+        assert_eq!(expected.to_hex(), "4d6724e079ec2763dc664740364971979aa148fb05483056a46e6deff9ce1a6b");
+        for split in [0, 1, 31, 32, 63, 64, 1023, 1024, 1025, 4096, 4097] {
+            let parts = [&input[..split], &[][..], &input[split..]];
+            assert_eq!(CacheKey::new_parts(&converter, &parts), expected, "split at {split}");
+        }
+        assert_eq!(CacheKey::new_parts(&converter, &[]), CacheKey::new(&converter, b""));
+        let other_version = Upper { version: 2, runs: AtomicUsize::new(0) };
+        assert_ne!(CacheKey::new_parts(&other_version, &[&input]), expected);
+    }
+
+    #[test]
+    fn borrowed_parts_find_an_entry_written_from_contiguous_input() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path()).unwrap();
+        let converter = Upper { version: 1, runs: AtomicUsize::new(0) };
+        let path = cache.get_or_convert(&converter, b"prefixpayload").unwrap();
+        let key = CacheKey::new_parts(&converter, &[&b"prefix"[..], &b"payload"[..]]);
+        assert_eq!(cache.path_for(&key), path);
+        assert_eq!(std::fs::read(cache.path_for(&key)).unwrap(), b"PREFIXPAYLOAD");
     }
 
     #[test]

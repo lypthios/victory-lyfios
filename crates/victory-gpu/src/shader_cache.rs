@@ -440,12 +440,11 @@ fn cached(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], container].concat();
     let mut converter = Translate {
         translate,
         produced: Mutex::new(None),
     };
-    let key = CacheKey::new(&converter, &input);
+    let key = CacheKey::new_parts(&converter, &[&build[..], container]);
     let path = cache.path_for(&key);
     if let Some(shader) = std::fs::read(&path).ok().and_then(|bytes| decode(&bytes)) {
         if !victory_shader::emit::sampled_marks_on() && shader.root_uavs.contains(&victory_shader::emit::SLOT_SAMPLED) {
@@ -462,6 +461,9 @@ fn cached(
         }
     }
 
+    // Only a miss needs contiguous converter input. Warm hits hash the
+    // borrowed build and container without copying the whole container.
+    let input = [&build[..], container].concat();
     let published = cache.convert_and_store(&key, &converter, &input);
     if let Some(shader) = converter.produced.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
         MISSES.fetch_add(1, Ordering::Relaxed);
