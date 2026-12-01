@@ -240,9 +240,12 @@ fn fill() {
         // textures need (seven tenths of the budget; the title's own copies stop at eight).
         let card_room = card_wanted
             && host.video_memory().is_none_or(|[budget, used, ..]| used + SIZE <= budget / 100 * 70);
+        // (AMRE's budget controller holds this optional work back while
+        // memory presses or a burst is under way; false when it is off.)
+        let held = crate::amre::speculation_held();
         let (more_shared, more_card) = (
-            shared < want && !ram_high,
-            card < want && card_room && !ram_high && !card_high,
+            shared < want && !ram_high && !held,
+            card < want && card_room && !ram_high && !card_high && !held,
         );
         if !more_shared && !more_card {
             if !said && shared >= want && (card >= want || !card_room) && card_wanted {

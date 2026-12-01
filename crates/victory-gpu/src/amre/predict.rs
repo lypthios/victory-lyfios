@@ -31,6 +31,11 @@ pub(crate) const HORIZON_MS: u64 = 30_000;
 /// The most textures remembered; past it the ones seen longest ago go.
 const MOST: usize = 65_536;
 /// The upper edges of the delays counted, in milliseconds.
+/// A return this soon after a letting go is thrash: the copy should not have gone.
+pub(crate) const THRASH_MS: u64 = 10_000;
+/// How long a copy that thrashes is kept although idle, and the most bytes kept so.
+const KEEP_MS: u64 = 30_000;
+const KEEP_MOST: u64 = 256 << 20;
 const EDGES: [u64; 8] = [500, 1_000, 2_000, 5_000, 10_000, 30_000, 60_000, 300_000];
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -40,6 +45,10 @@ struct Known {
     seen_ms: u64,
     /// Let go at this time and not back yet, its bytes, and what was said.
     gone: Option<(u64, u64, bool)>,
+    /// Returns within [`THRASH_MS`] of a letting go, in a row.
+    quick: u8,
+    /// Kept although idle until this time, and its bytes ([`Predictor::keep`]).
+    kept: Option<(u64, u64)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -57,6 +66,11 @@ pub(crate) struct Stats {
     /// five of them (0: none seen).
     pub(crate) returns: u64,
     pub(crate) recommended_keep_ms: u64,
+    /// Returns within [`THRASH_MS`]: a copy let go and made again at once.
+    pub(crate) thrash: u64,
+    /// Lettings go held off by [`Predictor::keep`], and the bytes kept so now.
+    pub(crate) kept: u64,
+    pub(crate) kept_bytes: u64,
 }
 
 #[derive(Default)]
@@ -68,10 +82,13 @@ pub(crate) struct Predictor {
 
 impl Predictor {
     fn forget(&mut self, key: u64) {
-        if let Some(known) = self.known.remove(&key)
-            && let Some((_, bytes, said)) = known.gone
-        {
-            Self::judge(&mut self.stats, said, false, bytes);
+        if let Some(known) = self.known.remove(&key) {
+            if let Some((_, kept)) = known.kept {
+                self.stats.kept_bytes = self.stats.kept_bytes.saturating_sub(kept);
+            }
+            if let Some((_, bytes, said)) = known.gone {
+                Self::judge(&mut self.stats, said, false, bytes);
+            }
         }
     }
 
@@ -104,6 +121,12 @@ impl Predictor {
         self.delays[EDGES.iter().position(|&edge| delay < edge).unwrap_or(EDGES.len())] += 1;
         self.stats.returns += 1;
         let back = delay < HORIZON_MS;
+        if delay < THRASH_MS {
+            known.quick = known.quick.saturating_add(1);
+            self.stats.thrash += 1;
+        } else {
+            known.quick = 0;
+        }
         if back {
             known.returns += 1.0;
         } else if said {
@@ -111,6 +134,47 @@ impl Predictor {
         }
         Self::judge(&mut self.stats, said, back, bytes);
         self.stats.recommended_keep_ms = self.keep_ms();
+    }
+
+    /// Whether the idle copy of texture `key` (`bytes`) is kept this time
+    /// instead of let go: it came back within [`THRASH_MS`] the last two
+    /// times it was let go, and the sum kept so stays under [`KEEP_MOST`].
+    /// Kept for [`KEEP_MS`] at most from the first asking; after that it
+    /// goes like any other, and has to earn the keeping again. The caller
+    /// asks only while nothing presses.
+    pub(crate) fn keep(&mut self, key: u64, bytes: u64, now_ms: u64) -> bool {
+        let Some(known) = self.known.get_mut(&key) else { return false };
+        match known.kept {
+            Some((until, _)) if now_ms < until => return true,
+            Some((_, kept)) => {
+                // Its time is up: it goes, and starts from nothing.
+                known.kept = None;
+                known.quick = 0;
+                self.stats.kept_bytes = self.stats.kept_bytes.saturating_sub(kept);
+                return false;
+            }
+            None => {}
+        }
+        if known.quick < 2 || bytes > KEEP_MOST / 4 || self.stats.kept_bytes + bytes > KEEP_MOST {
+            return false;
+        }
+        known.kept = Some((now_ms + KEEP_MS, bytes));
+        known.seen_ms = now_ms;
+        self.stats.kept += 1;
+        self.stats.kept_bytes += bytes;
+        true
+    }
+
+    /// Nothing is kept any more (memory presses, or a burst is under way):
+    /// every copy goes by the sweep's own rules again.
+    pub(crate) fn keep_none(&mut self) {
+        if self.stats.kept_bytes == 0 {
+            return;
+        }
+        for known in self.known.values_mut() {
+            known.kept = None;
+        }
+        self.stats.kept_bytes = 0;
     }
 
     /// Once a second: lettings go whose horizon is over are judged.
@@ -200,7 +264,7 @@ fn key_of(address: usize) -> u64 {
 
 /// `resource.rs`: the host copy of the title texture at `address` was let go.
 pub(crate) fn let_go(address: usize, bytes: u64) {
-    if !super::modules().predict {
+    if !on() {
         return;
     }
     let now = crate::host::now_ms();
@@ -209,7 +273,7 @@ pub(crate) fn let_go(address: usize, bytes: u64) {
 
 /// `resource.rs`: the title texture at `address` has a host copy again.
 pub(crate) fn made_again(address: usize) {
-    if !super::modules().predict {
+    if !on() {
         return;
     }
     let now = crate::host::now_ms();
@@ -218,13 +282,30 @@ pub(crate) fn made_again(address: usize) {
 
 /// Clear the old resource before its object address can identify another one.
 pub(crate) fn released(address: usize) {
-    if super::modules().predict {
+    if on() {
         global().0.lock().unwrap_or_else(|e| e.into_inner()).forget(key_of(address));
     }
 }
 
 pub(crate) fn tick(now_ms: u64) {
-    global().0.lock().unwrap_or_else(|e| e.into_inner()).tick(now_ms);
+    let mut predictor = global().0.lock().unwrap_or_else(|e| e.into_inner());
+    predictor.tick(now_ms);
+    if super::budget::current() != super::budget::State::Normal || super::budget::burst() {
+        predictor.keep_none();
+    }
+}
+
+/// Whether the predictor records: asked for by name, or feeding the budget
+/// module's keeping of copies that thrash.
+pub(crate) fn on() -> bool {
+    let modules = super::modules();
+    modules.predict || modules.budget
+}
+
+/// [`Predictor::keep`] for the title texture at `address`.
+pub(crate) fn keep(address: usize, bytes: u64) -> bool {
+    let now = crate::host::now_ms();
+    global().0.lock().unwrap_or_else(|e| e.into_inner()).keep(key_of(address), bytes, now)
 }
 
 #[cfg(test)]
@@ -243,6 +324,71 @@ mod tests {
         p.made(42, 400);
         assert_eq!(p.stats().returns, 1);
         assert!(!p.let_go(42, MIB, 500));
+    }
+
+    /// Let go and back within seconds, twice: kept the third time, for a
+    /// while, within the sum; and not for ever.
+    #[test]
+    fn a_copy_that_thrashes_is_kept_for_a_while_and_within_the_sum() {
+        const MIB: u64 = 1 << 20;
+        let mut p = Predictor::default();
+        // Never seen, or seen once: not kept.
+        assert!(!p.keep(1, 8 * MIB, 0));
+        p.let_go(1, 8 * MIB, 0);
+        p.made(1, 2_000);
+        assert!(!p.keep(1, 8 * MIB, 3_000));
+        p.let_go(1, 8 * MIB, 4_000);
+        p.made(1, 5_000);
+        assert_eq!(p.stats().thrash, 2);
+        // Twice in a row: kept, and still kept at the next askings of its time.
+        assert!(p.keep(1, 8 * MIB, 6_000));
+        assert!(p.keep(1, 8 * MIB, 20_000));
+        assert_eq!((p.stats().kept, p.stats().kept_bytes), (1, 8 * MIB));
+        // Its time is up: it goes, and is not kept again until it has thrashed again.
+        assert!(!p.keep(1, 8 * MIB, 6_000 + KEEP_MS));
+        assert_eq!(p.stats().kept_bytes, 0);
+        assert!(!p.keep(1, 8 * MIB, 7_000 + KEEP_MS));
+        // A slow return in between ends the row.
+        let mut p = Predictor::default();
+        p.let_go(2, MIB, 0);
+        p.made(2, 1_000);
+        p.let_go(2, MIB, 2_000);
+        p.made(2, 2_000 + THRASH_MS);
+        assert!(!p.keep(2, MIB, 20_000));
+    }
+
+    #[test]
+    fn what_is_kept_never_exceeds_its_sum_and_goes_when_memory_presses() {
+        const MIB: u64 = 1 << 20;
+        let mut p = Predictor::default();
+        for key in 0..40u64 {
+            for round in 0..2u64 {
+                p.let_go(key, 16 * MIB, round * 2_000);
+                p.made(key, round * 2_000 + 500);
+            }
+        }
+        let kept = (0..40u64).filter(|&key| p.keep(key, 16 * MIB, 5_000)).count() as u64;
+        assert_eq!(kept * 16 * MIB, KEEP_MOST);
+        assert_eq!(p.stats().kept_bytes, KEEP_MOST);
+        // One too large to be worth a quarter of the sum is never kept.
+        p.let_go(99, 100 * MIB, 0);
+        p.made(99, 100);
+        p.let_go(99, 100 * MIB, 200);
+        p.made(99, 300);
+        assert!(!p.keep(99, 100 * MIB, 400));
+        // Memory presses: nothing is kept, at once.
+        p.keep_none();
+        assert_eq!(p.stats().kept_bytes, 0);
+        assert!(p.known.values().all(|k| k.kept.is_none()));
+        // A texture that is destroyed takes its bytes out of the sum.
+        let mut p = Predictor::default();
+        for round in 0..2u64 {
+            p.let_go(7, MIB, round * 2_000);
+            p.made(7, round * 2_000 + 500);
+        }
+        assert!(p.keep(7, MIB, 5_000));
+        p.forget(7);
+        assert_eq!(p.stats().kept_bytes, 0);
     }
 
     #[test]

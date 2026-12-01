@@ -51,6 +51,13 @@ pub(crate) enum T {
     /// Device removals, and the reason's HRESULT.
     DeviceRemoved,
     DeviceRemovedReason,
+    /// The sweep's trims of idle pools: bytes its scratch and upload
+    /// counters fell by and times it ran; of those, because AMRE asked
+    /// before the layer's own rule did.
+    Reclaimed,
+    Trims,
+    ReclaimedEarly,
+    TrimsEarly,
     Count,
 }
 
@@ -237,21 +244,7 @@ struct Engine {
     was_critical: bool,
 }
 
-/// What the panel shows of the last look.
-#[derive(Clone, Copy, Default)]
-struct Shown {
-    state: &'static str,
-    budget_mib: u64,
-    used_mib: u64,
-    up_mib_s: f64,
-    back_mib_s: f64,
-    reused: u64,
-    alerts: u64,
-    fallbacks: u64,
-}
-
 static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
-static SHOWN: Mutex<Option<Shown>> = Mutex::new(None);
 
 /// A look, from the engine's thread: the controller's step, and once a
 /// second the line. `noticed`: the system's budget notice woke the thread.
@@ -280,7 +273,17 @@ pub(crate) fn look(noticed: bool) {
         },
         noticed,
     );
-    if super::modules().predict {
+    // The governor of load transitions: what the layer counts, as it is now.
+    let kinds = crate::resource::kind_numbers();
+    budget::load(budget::Load {
+        now_ms,
+        made: kinds[6],
+        made_again: kinds[4],
+        up_bytes: crate::host::amre_up_bytes(),
+        staging: crate::texture::live_staging_bytes(),
+        waiting: compiling,
+    });
+    if super::predict::on() {
         super::predict::tick(now_ms);
     }
     let mut guard = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
@@ -336,6 +339,12 @@ pub(crate) fn look(noticed: bool) {
     line.u("why", u64::from(reading.why));
     line.u("transitions", reading.transitions);
     line.u("budget_cuts", reading.cuts);
+    line.u("bursts", budget::BURSTS.load(Relaxed));
+    line.u("burst_now", u64::from(budget::burst()));
+    line.u("reclaimed_bytes", counted(T::Reclaimed));
+    line.u("reclaimed_early_bytes", counted(T::ReclaimedEarly));
+    line.u("trims", counted(T::Trims));
+    line.u("trims_early", counted(T::TrimsEarly));
     line.u("looks", budget::LOOKS[0].load(Relaxed));
     line.u("looks_noticed", budget::LOOKS[1].load(Relaxed));
     line.u("notice_registered", budget::notify::REGISTERED.load(Relaxed));
@@ -480,6 +489,9 @@ pub(crate) fn look(noticed: bool) {
     line.u("predict_wrong", predict.wrong);
     line.u("predict_keep_ms", predict.recommended_keep_ms);
     line.u("predict_wasted_bytes", predict.wasted_bytes);
+    line.u("thrash_returns", predict.thrash);
+    line.u("kept_idle", predict.kept);
+    line.u("kept_idle_bytes_now", predict.kept_bytes);
     // Frames.
     line.f("present_calls_per_second", fps);
     line.null("generated_per_rendered");
@@ -502,21 +514,12 @@ pub(crate) fn look(noticed: bool) {
     line.u("device_removed", counted(T::DeviceRemoved));
     line.hex("device_removed_reason", counted(T::DeviceRemovedReason) as u32);
 
-    let mib = |bytes: u64| bytes >> 20;
-    let shown = Shown {
-        state: reading.state.name(),
-        budget_mib: mib(own[0]),
-        used_mib: mib(own[1]),
-        up_mib_s: preparing[1] as f64 / seconds / f64::from(1u32 << 20),
-        back_mib_s: copy_back[1] as f64 / seconds / f64::from(1u32 << 20),
-        reused: numbers.alive[5] + crate::texback::pool_hits(),
-        alerts: budget::CRITICALS.load(Relaxed) + counted(T::AllocationRefused),
-        fallbacks: counted(T::PlanFallback),
-    };
+    line.u("upload_bytes_s", (preparing[1] as f64 / seconds) as u64);
+    line.u("copy_back_bytes_s", (copy_back[1] as f64 / seconds) as u64);
+    line.u("reused", numbers.alive[5] + crate::texback::pool_hits());
     // The file is written with the engine's state let go: the panel reads
     // that state from the presenting thread and must not wait for a disk.
     drop(guard);
-    *SHOWN.lock().unwrap_or_else(|e| e.into_inner()) = Some(shown);
     write_line(line);
 }
 
@@ -531,23 +534,30 @@ fn process_committed() -> Option<u64> {
 
 /// The panel's lines (`host/panel.rs`): the mode and the state, the budget,
 /// transfers, what was taken again instead of made, alerts.
-pub(crate) fn panel_lines(mode: super::Mode, modules: super::Modules) -> Vec<String> {
-    let shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or_default();
-    let gb = |mib: u64| mib as f64 / 1024.0;
-    let acts = if mode == super::Mode::Adaptive && modules.budget { "ACTS" } else { "WATCHES" };
-    let mut lines = vec![
-        format!("AMRE {}  {}  {acts}", mode.name(), if shown.state.is_empty() { "STARTING" } else { shown.state }).to_uppercase(),
-        format!(
-            "AMRE VRAM {:.1}/{:.1} GIB",
-            gb(shown.used_mib),
-            gb(shown.budget_mib),
-        ),
-        format!("AMRE UP {:.0} MB/S  BACK {:.1}  REUSED {}", shown.up_mib_s, shown.back_mib_s, shown.reused),
-    ];
-    if shown.alerts != 0 || shown.fallbacks != 0 {
-        lines.push(format!("AMRE ALERTS {}  FALLBACKS {}", shown.alerts, shown.fallbacks));
-    }
-    lines
+pub(crate) fn panel_lines(mode: super::Mode, modules: super::Modules) -> [String; super::PANEL_LINES as usize] {
+    // Read from the engine's own published words, with no lock: the
+    // presenting thread never waits for a look.
+    let looked = budget::LOOKS[0].load(Relaxed) != 0;
+    let state = budget::current();
+    let pressure = match (looked, budget::burst()) {
+        (false, _) => "STARTING".to_owned(),
+        (true, false) => state.name().to_owned(),
+        (true, true) => format!("{}  LOAD BURST", state.name()),
+    };
+    // ACTIVE only when the controller both runs and may act; a mode that
+    // only watches says so, and a controller not asked for is OFF.
+    let controller = match (mode, modules.budget, looked) {
+        (super::Mode::Adaptive, true, true) => "ACTIVE",
+        (super::Mode::Adaptive, true, false) => "STARTING",
+        (super::Mode::Adaptive, false, _) => "OFF",
+        _ => "WATCHING ONLY",
+    };
+    [
+        format!("AMRE: {}", mode.name().to_uppercase()),
+        format!("MEMORY PRESSURE: {pressure}"),
+        format!("BUDGET CONTROLLER: {controller}"),
+        format!("RECLAIMED: {} MB  EARLY {}", counted(T::Reclaimed) >> 20, counted(T::ReclaimedEarly) >> 20),
+    ]
 }
 
 // ------------------------------------------------------------------ file

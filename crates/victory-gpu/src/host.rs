@@ -932,8 +932,16 @@ fn sweep() {
     crate::amre::tick();
     // (Every sweep: the send memory in use lately, which its trim keeps.)
     send::tick();
-    let pressured = crate::residency::pressured();
+    // AMRE's budget controller (`VICTORY_AMRE=adaptive` with
+    // `VICTORY_AMRE_BUDGET=1`; false otherwise) asks for these same trims of
+    // idle pools before the PC's memory is short by the rule above: when its
+    // lines say the memory is running out, or a burst of allocation is under
+    // way. What the trims let go is what they always let go.
+    let short = crate::residency::pressured();
+    let pressured = short || crate::amre::trims_asked();
     if pressured {
+        let held = || ALIVE[2].load(Ordering::Relaxed) + ALIVE[7].load(Ordering::Relaxed);
+        let before = held();
         if idle_reclaim() {
             crate::list::trim_idle(now);
         }
@@ -942,6 +950,7 @@ fn sweep() {
         crate::texback::sweep_read_backs();
         send::trim();
         crate::texture::trim_spare_linear();
+        crate::amre::reclaimed(before.saturating_sub(held()), !short);
     }
     crate::shadow::trim_snapshot_pool(pressured);
     uav_pool::sweep_uav_spare();
@@ -997,6 +1006,12 @@ pub(crate) fn amre_numbers() -> crate::amre::telemetry::HostNumbers {
         alive: std::array::from_fn(|i| get(&ALIVE[i])),
         submissions: submissions(),
     }
+}
+
+/// Bytes of title memory copied up since the last frame-rate line (it goes
+/// back to 0 with that line), for AMRE's governor of load transitions.
+pub(crate) fn amre_up_bytes() -> u64 {
+    PREPARING[1].load(Ordering::Relaxed)
 }
 
 /// The number of the newest submission begun, and of the newest of which all

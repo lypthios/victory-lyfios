@@ -121,6 +121,15 @@ pub(super) struct Shape {
 /// The numbers panel's box.
 const PANEL: Shape = Shape { columns: COLUMNS, lines: LINES, graphs: GRAPHS };
 
+/// The numbers panel's box in this run: with AMRE on (`VICTORY_AMRE`), taller
+/// by its lines. (The box was 13 lines whatever was written into it, so the
+/// lines AMRE added pushed the last ones out of it and were themselves
+/// where nobody looked: the first session with it showed none.)
+fn panel_shape() -> Shape {
+    let amre = if crate::amre::observing() { crate::amre::PANEL_LINES } else { 0 };
+    Shape { lines: LINES + amre, ..PANEL }
+}
+
 /// The box's size in pixels, a dot being `scale` of them each way.
 const fn size(shape: Shape, scale: u32) -> (u32, u32) {
     (
@@ -579,7 +588,8 @@ impl Panel {
         let ms = elapsed.as_secs_f64() * 1e3 / frames;
         let pc = self.sample(1e3 / ms.max(0.001), host);
         self.lines = text(&c, ms, self.worst, cost, pc, self.output, host);
-        // AMRE's lines (`VICTORY_AMRE`; none when it is off), above the legend.
+        // AMRE's lines (`VICTORY_AMRE`; none when it is off), above the
+        // legend of the graphs: the box is that much taller ([`panel_shape`]).
         if crate::amre::observing() {
             let legend = self.lines.len().saturating_sub(1);
             self.lines.splice(legend..legend, crate::amre::panel_lines());
@@ -616,7 +626,7 @@ impl Panel {
         if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
             // (What the card may still read stays: a picture's size changes once or twice in a run.)
             std::mem::forget(self.buffers.take());
-            self.buffers = Buffers::new(host, PANEL, format, scale);
+            self.buffers = Buffers::new(host, panel_shape(), format, scale);
             self.failed = self.buffers.is_none();
             self.failed_at = self.failed.then_some((format, scale));
             self.changed = true;

@@ -113,6 +113,9 @@ fn settings() -> &'static Settings {
                 transfer = modules.transfer,
                 cache = modules.cache,
                 predict = modules.predict,
+                asked_mode = std::env::var("VICTORY_AMRE").unwrap_or_default().trim(),
+                asked_budget = std::env::var("VICTORY_AMRE_BUDGET").unwrap_or_default().trim(),
+                telemetry_file = std::env::var_os("VICTORY_AMRE_LOG_DIR").is_some_and(|v| !v.is_empty()),
                 "AMRE (VICTORY_AMRE): the experimental memory and resource engine is on"
             );
         }
@@ -144,10 +147,48 @@ pub(crate) fn tick() {
     STARTED.call_once(budget::notify::start);
 }
 
-/// Whether work that only pays off later (prefetch, textures made ahead)
-/// is held back: from [`budget::State::Elevated`] on.
+/// Whether work that only pays off later (the texture prefetch, buffers
+/// made ahead) is held back: from [`budget::State::Elevated`] on, and while
+/// a burst of allocation is under way ([`budget::Governor`]).
 pub(crate) fn speculation_held() -> bool {
-    settings().modules.budget && budget::current().holds_speculation()
+    settings().modules.budget && (budget::current().holds_speculation() || budget::burst())
+}
+
+/// Whether the sweep does its trims of idle pools now although
+/// `residency.rs` does not yet call the PC's memory short
+/// ([`budget::State::trims`]). The trims are the sweep's own, of what is
+/// idle; nothing a list, a descriptor or a pending submission names is
+/// touched by them, and nothing of the budget the layer reads changes.
+pub(crate) fn trims_asked() -> bool {
+    settings().modules.budget && budget::trims()
+}
+
+/// `host.rs` `sweep`: its trims gave back `bytes` of scratch and upload
+/// memory (what its own counters fell by). `early`: they ran because AMRE
+/// asked, before the layer's own rule would have.
+pub(crate) fn reclaimed(bytes: u64, early: bool) {
+    if !observing() {
+        return;
+    }
+    telemetry::add(telemetry::T::Reclaimed, bytes);
+    telemetry::add(telemetry::T::Trims, 1);
+    if early {
+        telemetry::add(telemetry::T::ReclaimedEarly, bytes);
+        telemetry::add(telemetry::T::TrimsEarly, 1);
+    }
+}
+
+/// `resource.rs` `let_go_idle`: whether the idle host copy of the title
+/// texture at `address` (`bytes` of the card's memory) stays this time. Only
+/// one that keeps being let go and made again within seconds, only while
+/// nothing presses and no burst is under way, and only up to a small sum
+/// ([`predict::Predictor::keep`]): what it saves is the upload and the
+/// detile of a texture that is wanted again at once.
+pub(crate) fn keeps_idle(address: usize, bytes: u64) -> bool {
+    if !settings().modules.budget || budget::current() != budget::State::Normal || budget::burst() {
+        return false;
+    }
+    predict::keep(address, bytes)
 }
 
 /// What `flags` (a host texture's `D3D12_RESOURCE_FLAGS`) make of it in the
@@ -239,8 +280,11 @@ pub(crate) fn panel_lines() -> Vec<String> {
     if !observing() {
         return Vec::new();
     }
-    telemetry::panel_lines(mode(), modules())
+    telemetry::panel_lines(mode(), modules()).to_vec()
 }
+
+/// How many lines [`panel_lines`] gives: the panel's box is made that much taller.
+pub(crate) const PANEL_LINES: u32 = 4;
 
 #[cfg(test)]
 mod tests {
@@ -264,6 +308,9 @@ mod tests {
         assert!(!m.budget && !m.detile && !m.transfer && !m.cache && !m.predict);
         assert!(!speculation_held());
         assert!(panel_lines().is_empty());
+        assert!(!trims_asked() && !speculation_held() && !keeps_idle(0x1234_0000, 1 << 20));
+        reclaimed(1 << 30, true);
+        assert_eq!(telemetry::panel_lines(Mode::Off, m)[0], "AMRE: OFF");
         // The ledger and the predictor are told nothing.
         let before = (ledger::global().totals(), predict::global().stats());
         texture_made(u64::MAX - 3, 0, 1 << 20, true, 0x1234_0000);

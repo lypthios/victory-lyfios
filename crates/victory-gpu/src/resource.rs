@@ -3630,6 +3630,10 @@ pub(crate) fn let_go_idle() {
                 crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
+                    // (AMRE: a copy that keeps coming back within seconds of
+                    // being let go stays a while, when nothing presses; never
+                    // on the way that frees the PC's memory. False when off.)
+                    && (unmapped_only || !crate::amre::keeps_idle(at, host.bytes))
             });
             if idle {
                 let pressure_gone = if unmapped_only {

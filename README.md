@@ -24,20 +24,46 @@ deferred release). AMRE adds one coordinating view over them:
   JSONL file. The F3 panel gets a few AMRE lines.
 - **Memory ledger**: a record for each host copy of a title texture, with
   bytes counted once. It only observes.
-- **Budget controller**: turns the readings into a pressure state (NORMAL,
-  ELEVATED, HIGH, CRITICAL, RECOVERY) with hysteresis, woken by the system's
-  own budget-change notice. When it is switched on, it does one thing under
-  pressure: it holds back the speculative texture prefetch.
-- **Predictor** (off by default): measures which textures come back after
-  they were let go. It recommends and starts no work.
+- **Budget controller** (v0.2): turns the card's use against its budget, the
+  PC's free memory, the commit still to be had and how fast the use grows into
+  a pressure state (NORMAL, ELEVATED, HIGH, CRITICAL, RECOVERY) with
+  hysteresis, woken by the system's own budget-change notice. Starting lines,
+  for an 8 GB card with 32 GB of RAM: free memory under 4 / 2 / 1 GB, commit
+  under 6 / 3 / 1.5 GB, the card over 95% of its budget, or over it.
+- **Preventive recovery** (v0.2): when the controller is on and those lines
+  are crossed, the layer's own trims of idle pools (spare upload and scratch
+  memory, idle lists, read-backs, the snapshot pool) run before the PC's
+  memory is short by the layer's own, later rule, and optional work (the
+  texture prefetch, buffers made ahead) is held back. Nothing in use is
+  touched and the budget the layer reads is not changed.
+- **Load transition governor** (v0.2): sees a burst of allocation (a scene
+  streaming in) in the rates of textures made, bytes copied up, staging
+  growth and pipelines queued, and for as long as it lasts holds optional
+  work back, lets idle pools go early and looks at memory four times a second.
+  It delays nothing a draw needs and inserts no waits.
+- **Thrash guard** (v0.2): a texture copy that keeps being let go and made
+  again within seconds is kept a while (at most 256 MB in all, only while
+  nothing presses).
+- **Predictor**: measures which textures come back after they were let go.
 
-What AMRE does **not** do in this version, by design of its v0.1.1 review:
-it does not change the budget the layer reads, does not evict anything, and
-the prototypes for partial texture detiling, partial reads and a texture
-cache are locked off in every mode (their code is built into tests only).
+The F3 panel shows four lines while AMRE is on:
 
-Honest status: built and tested with synthetic data; **no frame-rate or
-stability gain has been measured in a game**. Treat it as an experiment.
+```
+AMRE: ADAPTIVE
+MEMORY PRESSURE: NORMAL
+BUDGET CONTROLLER: ACTIVE
+RECLAIMED: 0 MB  EARLY 0
+```
+
+What AMRE does **not** do, by design of its review: it does not change the
+budget the layer reads, does not evict anything, writes nothing derived from
+a title to disk, and the prototypes for partial texture detiling, partial
+reads and a texture cache stay locked off in every mode (built into tests
+only) until their reads are proven to see one coherent state of memory.
+
+Honest status: built and tested with synthetic data; one play session of an
+earlier build was looked at through aggregate numbers only. **No frame-rate
+or stability gain of this version has been measured in a game.**
 
 ### Switches
 
@@ -112,6 +138,13 @@ with `VICTORY_HOME`, stays a plain `run` (`VICTORY_RUN_PLAIN=1` is enough).
 XSEmu notices that the BCPack tables are not in this repository and fetches
 them itself for every build, so adding the repository's address there is all
 an installation or an update takes.
+
+Its **Pre-cache** button runs `victory warm --jobs N <game folder>`. In this
+fork `warm` with a folder is the whole preparation (`preload`: every shader
+translated, then the pipelines made), in the folders a start uses. Run it
+once before the first start, and again after an update of this runner or of
+the graphics driver: without it shaders and pipelines are made while playing,
+which shows as stutter and as draws left out (the F3 panel's DROPPED).
 
 The command line, the Cargo layout (`-p victory`, the `diagnostics` feature),
 `victory play` and its options, `VICTORY_HOME` / `VICTORY_CACHE_DIR` /
