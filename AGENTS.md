@@ -4,7 +4,7 @@
 
 This is the public repository of VIctory-Lyfios
 (`https://github.com/lypthios/victory-lyfios`), a GPL-3.0-or-later fork of
-VIctory-NVIDIA at `e1251c31`. What may be pushed here, and what may not:
+VIctory-NVIDIA at `e1251c31`, synced to its main at `5fabb46e`. What may be pushed here, and what may not:
 
 - **Only redistributable source and documentation.** Never: anything from a
   game (executables, assets, shaders, saves, dumps, captures, logs of a run),

@@ -30,10 +30,13 @@ tree is made of. The people its history names as authors, in alphabetical order:
 - alessiodeia
 - Alex Pogorov
 - Alilou92
+- AliRanjbar (VazirAPI)
 - Alxspb
 - Andrea Casale
+- andrewpozdnakov7-jpg
 - AnoHunted
 - armin
+- ArnoX5
 - artor410
 - ashrafsdrop
 - AsterionXeity
@@ -125,6 +128,7 @@ tree is made of. The people its history names as authors, in alphabetical order:
 - EspressU
 - Ethan Anderson
 - Exorion
+- fainty0
 - FaLLenSkiLL
 - Fama Roman
 - fever308
@@ -159,6 +163,7 @@ tree is made of. The people its history names as authors, in alphabetical order:
 - heromike405-arch
 - hophaver
 - hussainmussa
+- iBooM72
 - icdmkg2
 - ifBars
 - igoroliveiradevv
@@ -228,6 +233,7 @@ tree is made of. The people its history names as authors, in alphabetical order:
 - Mateus Biegalski
 - Matheus
 - mattiolocoding
+- mcozcan
 - Melow-code
 - meower
 - Mericas77
@@ -303,6 +309,7 @@ tree is made of. The people its history names as authors, in alphabetical order:
 - seabed-dev
 - Sebastian
 - Sebastian Kondratowicz
+- senduora
 - sharan104
 - Shawn
 - shreezzz

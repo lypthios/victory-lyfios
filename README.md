@@ -4,9 +4,10 @@ A fork of [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)
 (itself built on [foxhound](https://github.com/readmet3xt-lab/foxhound) and
 [VIctory](https://github.com/Marvisak/VIctory)) that adds **AMRE**, an
 experimental Adaptive Memory & Resource Engine. Everything else is upstream's
-work at commit `e1251c31` (`v2026.11.30.03`): the loader, the Direct3D 12
-layer, the shader translator, DLSS and frame generation, the F1 menu and the
-F3 panel are unchanged. GPL-3.0-or-later, as upstream.
+work at its main, commit `5fabb46e` (after `v2026.11.30.03`): the loader, the
+Direct3D 12 layer, the shader translator, DLSS and frame generation and the
+F1 menu are unchanged; the F3 panel is upstream's with the lines named below
+added. GPL-3.0-or-later, as upstream.
 
 This is one person's experiment, not an upstream release. Problems with this
 fork belong in this repository's issues, not upstream's.
@@ -63,6 +64,13 @@ deferred release). AMRE adds one coordinating view over them:
   of GPU memory in use (the card's own or shared) is a byte of the
   process's private commit. The `process memory:` line says what is left
   unnamed with that counted.
+- **Upstream sync** (v0.3.1): upstream's main at `5fabb46e` (the new F1
+  menu and F3 panel, the loader's fixes), and six pull requests upstream had
+  open and not merged, each with its author: 4864 (a warm shader-cache hit
+  copies nothing), 4856 (Streamline's plugin directory), 4870 (out-of-memory
+  recovery without allocating) as they are; 4860, 4756 and 4737 off unless
+  asked for (`VICTORY_CARD_NO_MIRROR`, `VICTORY_TEXTURE_FAST_QUEUE`,
+  `VICTORY_POOL_SMALL_HOST`), since no session here has measured them.
 
 The F3 panel shows six lines while AMRE is on:
 
@@ -103,6 +111,9 @@ or stability gain of this version has been measured in a game.**
 | `VICTORY_AMRE_VAULT` | `0`, `1` | `1` | the vault's limit and cold tier (adaptive mode only) |
 | `VICTORY_AMRE_VAULT_MB` | a number | `20480` | the most the files may hold |
 | `VICTORY_AMRE_STAGING` | `0`, `1` | `1` | the shorter staging window under pressure (adaptive mode only) |
+| `VICTORY_CARD_NO_MIRROR` | `0`, `1` | `0` | upstream PR 4860: a card copy has no CPU mirror until shaders write it |
+| `VICTORY_TEXTURE_FAST_QUEUE` | `0`, `1` | `0` | upstream PR 4756: textures never uploaded go before re-checks |
+| `VICTORY_POOL_SMALL_HOST` | `0`, `1` | `0` | upstream PR 4737: 16 MiB buffer blocks and budget-capped spares on small PCs |
 | `VICTORY_AMRE_LOG_DIR` | an absolute folder outside any source tree | none | where the JSONL file goes |
 
 `victory play` (what a launcher starts) applies the recommended profile:
