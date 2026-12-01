@@ -71,17 +71,48 @@ deferred release). AMRE adds one coordinating view over them:
   recovery without allocating) as they are; 4860, 4756 and 4737 off unless
   asked for (`VICTORY_CARD_NO_MIRROR`, `VICTORY_TEXTURE_FAST_QUEUE`,
   `VICTORY_POOL_SMALL_HOST`), since no session here has measured them.
+- **Late mirrors in files** (v0.4): a card copy made without a CPU mirror
+  (`VICTORY_CARD_NO_MIRROR`, upstream PR 4860) gets it, when a shader comes
+  to write it, as a file's view at the address reserved for it, not as
+  private commit. Measured without the game: 64 mirrors of 8 MiB left out
+  cost 0 MB; 16 made late cost 0 MB of private commit in files, 129 MB in
+  process memory.
+- **Pools by state** (v0.4, `VICTORY_AMRE_POOLS`): the next block of the
+  CPU buffer pools is 8 MiB while memory is short, 16 MiB otherwise on a PC
+  of 32 GiB or less, 32 MiB on a larger one. On a fixed sequence of 4000
+  buffers: 2000 MB held after the burst with 8 MiB blocks against 4224 MB
+  with 64 MiB ones, for 529 blocks made against 66.
+- **Texture queue with AMRE** (v0.4, `VICTORY_TEXTURE_FAST_QUEUE`,
+  upstream PR 4756): with the budget controller acting, second looks at
+  textures already on the card are cut back as memory gets short (none at
+  Critical but one aged look a pass), first uploads are never dropped, and a
+  look that waited 120 frames gets a reserved share so it cannot starve.
+- **Partial detile, coherent and still locked** (v0.4): the pass is one
+  asking of the journal before any byte is read, checked again after, with
+  the whole texture as the answer whenever anything moved. Its tests pass
+  without the game; it stays locked until a played session is measured.
+- **Memory profiles and the F1 menu** (v0.4): AMRE's switches are lines of
+  the F1 menu, with three profiles (below).
 
-The F3 panel shows six lines while AMRE is on:
+The F3 panel shows nine lines while AMRE is on:
 
 ```
-AMRE: ADAPTIVE
+AMRE: ADAPTIVE  PROFILE BALANCED
 MEMORY PRESSURE: NORMAL
 BUDGET CONTROLLER: ACTIVE
 RECLAIMED: 0 MB  EARLY 0 MB
 FILE: 0 MB  COLD 0 MB  HOT 0
 STAGING: 0 MB  IN PLACE 0 MB
+LAZY MIRRORS: OFF
+POOLS: OFF  TEX QUEUE: OFF
+PARTIAL DETILE: LOCKED  UPLOAD: LOCKED
 ```
+
+With lazy mirrors on the seventh line is `NO MIRROR: n MB  MADE LATE n MB`,
+both since the start: the bytes of copies made without a mirror, and of
+those the bytes that got one later. With the texture queue on the eighth
+ends in `QUEUE: OFF n AGED n`: second looks put off, and let through by
+age, since the start.
 
 `RECLAIMED` is cumulative (what the trims gave back since the start, `EARLY`
 the part AMRE asked for early). `FILE` is now: bytes in files, which
@@ -114,13 +145,27 @@ or stability gain of this version has been measured in a game.**
 | `VICTORY_CARD_NO_MIRROR` | `0`, `1` | `0` | upstream PR 4860: a card copy has no CPU mirror until shaders write it |
 | `VICTORY_TEXTURE_FAST_QUEUE` | `0`, `1` | `0` | upstream PR 4756: textures never uploaded go before re-checks |
 | `VICTORY_POOL_SMALL_HOST` | `0`, `1` | `0` | upstream PR 4737: 16 MiB buffer blocks and budget-capped spares on small PCs |
+| `VICTORY_AMRE_POOLS` | `0`, `1` | `0` (`1` in the experimental profile) | pool blocks sized by AMRE's state (adaptive mode only) |
+| `VICTORY_AMRE_PROFILE` | `compatible`, `balanced`, `experimental` | `balanced` | read by `victory play`; the engine reads the switches it sets |
 | `VICTORY_AMRE_LOG_DIR` | an absolute folder outside any source tree | none | where the JSONL file goes |
 
-`victory play` (what a launcher starts) applies the recommended profile:
-`VICTORY_AMRE=adaptive` with `VICTORY_AMRE_BUDGET=1`, both named explicitly.
-The engine itself is off unless both are set, so `victory run` without them
-behaves as upstream. To turn it off: F1 menu, **AMRE MEMORY ENGINE** (OFF or
-OBSERVE; needs a restart), or `--set VICTORY_AMRE=0`.
+`victory play` (what a launcher starts) applies a memory profile, picked in
+the F1 menu under **AMRE: MEMORY PROFILE** (every AMRE line needs SAVE AND
+RESTART):
+
+| Profile | What it sets |
+|---|---|
+| `compatible` | `VICTORY_AMRE=observe`: numbers on F3, nothing acts |
+| `balanced` (default) | adaptive mode, the budget controller with its governor, the vault's cold tier, the staging window |
+| `experimental` | `balanced`, and lazy CPU mirrors, pools by state, the texture queue with AMRE: tested without the game only |
+
+Each part has its own F1 line (BY PROFILE, ON, OFF); ON or OFF there stands
+whatever the profile is, and `--set NAME=value` wins over both. The locked
+parts (incremental detiling, partial texture upload, the persistent
+resource cache) are shown as LOCKED and are in no profile. No profile
+touches DLSS, the resolution, frame generation or ray tracing. The engine
+itself is off unless its switches are set, so `victory run` without them
+behaves as upstream.
 
 ## Building
 
