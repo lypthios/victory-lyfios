@@ -689,7 +689,9 @@ fn load_and_init(asked: &Asked, require_line: bool, mfg_loaded: bool) -> Result<
     verify_signature(&path)?;
     let sl = load(&path)?;
     let sl = SL.get_or_init(|| sl);
-    let dir_wide: Vec<u16> = wide(&asked.dir);
+    // Streamline needs the same absolute directory the interposer was loaded from.
+    let dir = path.parent().ok_or("Streamline interposer has no parent directory")?;
+    let dir_wide = wide(dir);
     let paths = [dir_wide.as_ptr()];
     let log_wide = asked.log_dir.as_deref().map(wide);
     // Frame generation presents from the line's thread, in order with the
