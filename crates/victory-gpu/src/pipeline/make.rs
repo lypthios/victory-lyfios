@@ -631,6 +631,26 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
+/// Why a draw of `p` did not run ([`super::DropCause`]): left out on purpose,
+/// not made yet (a compile put off for memory too: it is tried again),
+/// refused for the run, or made (the draw stopped at something else).
+pub(super) fn cause(p: &Pending) -> super::DropCause {
+    use super::DropCause::{Failed, OnPurpose, Other, Waiting};
+    if p.left_out.is_some() {
+        return OnPurpose;
+    }
+    match p.made.get() {
+        None => Waiting,
+        Some(None) => Failed,
+        Some(Some(_)) => Other,
+    }
+}
+
+/// The host pipeline if it is made; nothing is started or counted.
+pub(super) fn made(p: &Pending) -> Option<&HostPipeline> {
+    p.made.get()?.as_ref()
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
@@ -1991,6 +2011,25 @@ mod tests {
         let own: OnceLock<Option<u32>> = OnceLock::new();
         assert!(settle(&own, None, false));
         assert_eq!(own.get(), Some(&None));
+    }
+
+    /// The panel's counts: not made yet waits, refused has failed for the
+    /// run, and left out on purpose is that whatever making it gave.
+    #[test]
+    fn a_drop_is_told_by_its_cause() {
+        use super::super::DropCause;
+        let mut p = Pending::new(Vec::new(), None);
+        assert_eq!(cause(&p), DropCause::Waiting);
+        // Put off for memory: tried again, so still waited for.
+        p.retry_at.store(u64::MAX, Ordering::Relaxed);
+        assert_eq!(cause(&p), DropCause::Waiting);
+        assert!(settle(&p.made, None, false));
+        assert_eq!(cause(&p), DropCause::Failed);
+        assert!(made(&p).is_none());
+        p.left_out = Some("a test");
+        assert_eq!(cause(&p), DropCause::OnPurpose);
+        p.left_out = None;
+        assert_eq!(cause(&p), DropCause::Failed);
     }
 
     #[test]

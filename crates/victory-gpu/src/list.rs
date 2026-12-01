@@ -3124,6 +3124,9 @@ extern "system" fn execute_indirect(
     let counter = crate::resource::buffer_bytes(count)
         .and_then(|(p, width)| indirect_buffer_address(p as u64, width, count_offset, 4));
     let mut ran = false;
+    // Why it did not run, for the panel (`crate::draw::drop_causes`).
+    #[cfg(windows)]
+    let mut cause = crate::pipeline::DropCause::Other;
     #[cfg(windows)]
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
@@ -3133,6 +3136,9 @@ extern "system" fn execute_indirect(
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         with_state_on(host_list_held(this), this, "execute_indirect", |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+            if !ran {
+                cause = s.drop_cause();
+            }
         });
     } else {
         #[cfg(all(windows, feature = "diagnostics"))]
@@ -3150,6 +3156,8 @@ extern "system" fn execute_indirect(
         list.taint_queries();
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(windows)]
+    crate::draw::count_cause(cause);
     static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.contains(&(signature as usize)) {

@@ -632,6 +632,44 @@ pub(crate) fn take_left_out() -> u64 {
     make::take_left_out()
 }
 
+/// Why a draw, dispatch or indirect execution did not run on the host, for
+/// the panel's counts (`crate::draw::count_cause`): its host pipeline is not
+/// made yet (it comes), could not be made (it never comes this run), is left
+/// out on purpose, or anything else (made, and the draw could not be bound,
+/// is of another kind, or has no pipeline set).
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DropCause {
+    Waiting,
+    Failed,
+    OnPurpose,
+    Other,
+}
+
+/// The [`DropCause`] of a draw of `this` that did not run, from what its host
+/// pipeline is now. Asks for nothing and counts nothing.
+#[cfg(windows)]
+pub(crate) fn drop_cause(this: This) -> DropCause {
+    if this.is_null() {
+        return DropCause::Other;
+    }
+    #[cfg(feature = "diagnostics")]
+    if is_skipped(this) {
+        return DropCause::OnPurpose;
+    }
+    make::cause(&pipeline(this).host)
+}
+
+/// The host pipeline of `this` if it is made: unlike [`host_pipeline`] it
+/// starts, waits for and counts nothing.
+#[cfg(windows)]
+pub(crate) fn made<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    make::made(&pipeline(this).host)
+}
+
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]

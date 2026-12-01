@@ -873,12 +873,6 @@ fn sample_mask_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SAMPLE_MASK").is_none_or(|v| v != "0"))
 }
 
-/// The draws dropped since [`take_dropped`].
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-pub(crate) fn dropped_now() -> u64 {
-    DROPPED.load(Ordering::Relaxed).saturating_sub(DROPPED_TAKEN.load(Ordering::Relaxed))
-}
-
 /// Draws, mesh dispatches and dispatches recorded but not run on the host
 /// (no host pipeline) since the last call.
 pub(crate) fn take_dropped() -> u64 {
@@ -1645,6 +1639,21 @@ pub(crate) static HEAP_TEXTURE_PASSES: [AtomicU64; 8] = [const { AtomicU64::new(
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 /// What [`DROPPED`] was at the last [`take_dropped`].
 static DROPPED_TAKEN: AtomicU64 = AtomicU64::new(0);
+
+/// Draws, dispatches and indirect executions not run on the host since the
+/// start, by [`crate::pipeline::DropCause`] (in its order): the panel's.
+static DROP_CAUSES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Counts one for [`drop_causes`].
+pub(crate) fn count_cause(cause: crate::pipeline::DropCause) {
+    DROP_CAUSES[cause as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Not run on the host since the start: for a pipeline not made yet, for one
+/// that could not be made, left out on purpose, and for anything else.
+pub(crate) fn drop_causes() -> [u64; 4] {
+    std::array::from_fn(|i| DROP_CAUSES[i].load(Ordering::Relaxed))
+}
 
 static TABLE_SLOT_DROPS: AtomicU64 = AtomicU64::new(0);
 
@@ -5056,12 +5065,14 @@ impl State {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_cause(self.drop_cause());
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_cause(self.drop_cause());
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
@@ -5075,6 +5086,7 @@ impl State {
                 "a dispatch without a host pipeline dropped"
             );
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_cause(self.drop_cause());
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -5087,10 +5099,13 @@ impl State {
             return;
         }
         if self.sky_miss_left_out(p) {
+            // (Not one of `DROPPED`, as before: the panel's count alone.)
+            count_cause(crate::pipeline::DropCause::OnPurpose);
             return;
         }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_cause(crate::pipeline::DropCause::Other);
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
             if crate::pipeline::is_builder(self.pipeline as This) {
@@ -5169,6 +5184,24 @@ impl State {
     /// title's denoiser cannot smooth (play session 2026-11-27, the house's parquet). Left out,
     /// those rays keep what the screen-space passes found. Water's are kept: without them its
     /// reflections hold earlier frames' bytes.
+    /// Why the draw, dispatch or indirect execution just asked did not run
+    /// (the panel's counts): what its pipeline lacks, the structure builder
+    /// that is off and the miss program left out being on purpose.
+    pub(crate) fn drop_cause(&self) -> crate::pipeline::DropCause {
+        use crate::pipeline::DropCause;
+        let this = self.pipeline as This;
+        if crate::pipeline::is_builder(this) && !crate::pipeline::builder_runs() {
+            return DropCause::OnPurpose;
+        }
+        let cause = crate::pipeline::drop_cause(this);
+        if cause == DropCause::Other
+            && crate::pipeline::made(this).is_some_and(|p| p.compute && self.sky_miss_left_out(p))
+        {
+            return DropCause::OnPurpose;
+        }
+        cause
+    }
+
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
         static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         !*KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP"))
@@ -5840,6 +5873,7 @@ impl State {
         if !ran {
             list.taint_queries();
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_cause(self.drop_cause());
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6537,6 +6571,7 @@ impl State {
         if !ran {
             list.taint_queries();
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_cause(self.drop_cause());
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6717,6 +6752,7 @@ impl State {
         if !ran {
             list.taint_queries();
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_cause(self.drop_cause());
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }

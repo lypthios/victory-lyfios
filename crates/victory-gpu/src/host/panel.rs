@@ -30,7 +30,7 @@ const GLYPH: (u32, u32) = (5, 7);
 const CELL: (u32, u32) = (6, 9);
 /// Characters in a line, lines, and the box's rim in dots.
 const COLUMNS: u32 = 40;
-const LINES: u32 = 13;
+const LINES: u32 = 15;
 const RIM: u32 = 3;
 
 /// Graphs under the text (FPS, the game's CPU, its memory, the card's
@@ -211,7 +211,13 @@ fn painted(lines: &[String], graphs: &[Vec<f32>], shape: Shape, scale: u32, colo
 #[derive(Clone, Copy, Default)]
 struct Counters([u64; COUNTERS]);
 
-const COUNTERS: usize = 11;
+const COUNTERS: usize = 14;
+/// Where the draws not run are among them, by cause: for a pipeline not made
+/// yet, for one that could not be made, left out on purpose, the others.
+const WAITED: usize = 8;
+const FAILED: usize = 11;
+const ON_PURPOSE: usize = 12;
+const OTHER: usize = 13;
 
 impl Counters {
     fn now() -> Counters {
@@ -221,6 +227,7 @@ impl Counters {
         #[cfg(not(feature = "diagnostics"))]
         let recording = 0;
         let get = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
+        let [waited, failed, on_purpose, other] = crate::draw::drop_causes();
         Counters([
             super::worked(),
             get(&CARD_CLOCK_US[0]),
@@ -230,9 +237,12 @@ impl Counters {
             get(&COPY_BACK[0]),
             get(&COPY_BACK[1]),
             get(&crate::shadow::CARD_STATS[0]),
-            crate::draw::dropped_now(),
+            waited,
             recording,
             crate::draw::drawn(),
+            failed,
+            on_purpose,
+            other,
         ])
     }
 
@@ -344,6 +354,20 @@ fn upscaler(dlss: Option<(&str, Option<char>)>) -> String {
     }
 }
 
+/// The draws' two lines, from a frame's counts: the draws run and those left
+/// out on purpose (`VICTORY_LEAVE_OUT`, ray-tracing passes without the
+/// structure builder: no fault), then the draws missing from the picture,
+/// with how many of them wait for a pipeline being made (they come) and how
+/// many have one that could not be made (they do not, this run). The rest of
+/// DROPPED had a pipeline and could not be bound. (One number before, of
+/// which most were left out on purpose: 542 of 799 a frame in a session's log.)
+fn drop_lines(drawn: f64, [waited, failed, on_purpose, other]: [f64; 4]) -> [String; 2] {
+    [
+        format!("DRAWS {drawn:.0}  SKIPPED {on_purpose:.0}"),
+        format!("DROPPED {:.0}  WAIT {waited:.0}  FAIL {failed:.0}", waited + failed + other),
+    ]
+}
+
 /// The text. `c`: [`Counters`] per frame, `ms` a frame's time, `worst` the
 /// longest frame's, `cost` what this takes of a frame, in microseconds,
 /// `output` the picture's size.
@@ -373,6 +397,7 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (u3
         "RAY TRACING OFF"
     };
     let [cpu, free] = pc_lines(pc);
+    let [draws, drops] = drop_lines(c[10], [c[WAITED], c[FAILED], c[ON_PURPOSE], c[OTHER]]);
     vec![
         format!("FPS {fps:.1}  FRAME {ms:.1} MS  LONGEST {worst:.0}"),
         format!("{console}  BUILD {}", env!("VICTORY_BUILD")).to_uppercase(),
@@ -381,7 +406,8 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (u3
         generated(fps, crate::streamline::framegen_reading()),
         rays.to_owned(),
         format!("GPU BUSY {:.1} MS  WAITS FOR GPU {:.1}", ms - idle, c[3] / 1e3),
-        format!("DRAWS {:.0}  DROPPED {:.0}", c[10], c[8]),
+        draws,
+        drops,
         format!("RAM {:.1} GB", gb(private)),
         format!("VRAM {:.1}/{:.1} GB  SHARED {:.1}", gb(used), gb(budget), gb(shared)),
         cpu,
@@ -924,7 +950,8 @@ impl Advisor {
             gpu_ms: ms - (c[1] / 1e3).min(ms),
             wait_ms: c[3] / 1e3,
             making: crate::pipeline::making(),
-            dropped: c[8],
+            // Those whose pipeline could not be made: what its note is about.
+            dropped: c[FAILED],
             vram: gb(used),
             budget: gb(budget),
             cap: cap.unwrap_or(0.0),
@@ -1116,6 +1143,20 @@ mod tests {
     fn the_pc_lines_fit() {
         let pc = Pc { cpu_game: 100.0, cpu_pc: 100.0, free: 127 << 30, total: 128 << 30, commit_left: 199 << 30 };
         for line in pc_lines(pc).iter().map(String::as_str).chain([LEGEND]) {
+            assert!(line.len() <= COLUMNS as usize, "{line}");
+        }
+    }
+
+    /// Draws left out on purpose are not among the dropped ones, which are
+    /// told with those that wait and those that failed; the lines fit the box.
+    #[test]
+    fn dropped_draws_are_told_by_cause() {
+        let [draws, drops] = drop_lines(4321.0, [3.0, 9.0, 542.0, 2.0]);
+        assert_eq!(draws, "DRAWS 4321  SKIPPED 542");
+        assert_eq!(drops, "DROPPED 14  WAIT 3  FAIL 9");
+        let [draws, drops] = drop_lines(0.0, [0.0; 4]);
+        assert_eq!((draws.as_str(), drops.as_str()), ("DRAWS 0  SKIPPED 0", "DROPPED 0  WAIT 0  FAIL 0"));
+        for line in drop_lines(99_999.0, [33_333.0, 33_333.0, 99_999.0, 33_333.0]) {
             assert!(line.len() <= COLUMNS as usize, "{line}");
         }
     }
