@@ -12972,6 +12972,8 @@ impl HostList {
         let (mut us, mut bytes) = (std::time::Duration::ZERO, 0u64);
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
+        // Copies a placed copy's destination lies over that have no mirror yet.
+        let mut missing_mirrors: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::new();
         for (i, step) in self.deferred().copies.iter().enumerate() {
             if let &Step::Copy(dst, src, len) = step {
                 if taken(i) {
@@ -13031,6 +13033,20 @@ impl HostList {
                 }
                 Step::Placed(p) => {
                     let started = std::time::Instant::now();
+                    // Copies over the destination that have no CPU mirror
+                    // (`VICTORY_CARD_NO_MIRROR`) would send title memory as
+                    // this copy leaves it to draws ahead of it in the list:
+                    // they get their mirror first, with the bytes from before.
+                    if crate::shadow::no_mirror() {
+                        crate::shadow::for_each_overlapping(p.dst as u64, p.len as u64, |shadow| {
+                            if shadow.mirror_missing() {
+                                missing_mirrors.push(shadow.clone());
+                            }
+                        });
+                        for shadow in missing_mirrors.drain(..) {
+                            shadow.ensure_mirror();
+                        }
+                    }
                     if crate::heap_marks::on() && crate::descriptor::in_shader_heap(p.dst, p.len) {
                         crate::heap_marks::prep_wrote();
                     }
@@ -16644,6 +16660,35 @@ impl Meter {
                     per_frame(4) / 1e6,
                     per_frame(5),
                     per_frame(6) / 1e3
+                );
+            }
+            if crate::shadow::mirror_stats() || crate::shadow::no_mirror() {
+                // `VICTORY_MIRROR_STATS=1`: what the CPU mirrors of the card
+                // copies hold, and what copy-on-write in their place would
+                // have cost here (`crate::shadow::mirror_stats`).
+                let [unwritten, written, written_big, copies, left_out] = crate::shadow::mirror_census();
+                let [lazy, lazy_bytes, promoted, promoted_bytes] =
+                    [0, 1, 2, 3].map(|i| crate::shadow::LAZY_MIRRORS[i].load(Ordering::Relaxed));
+                let [ranges, range_bytes, big_ranges, big_range_bytes] =
+                    [0, 1, 2, 3].map(|i| crate::shadow::MIRROR_DECLARED[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                let [under, under_big, under_pc] =
+                    [0, 1, 2].map(|i| crate::shadow::MIRROR_UNDER[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                tracing::info!(
+                    "CPU mirrors of card copies (VICTORY_MIRROR_STATS): {copies} copies, {} MB never written by \
+                     shaders, {} MB written ({} MB of it in copies of 128 MiB and more); per frame: {ranges:.0} \
+                     ranges newly declared written ({:.1} MB; {big_ranges:.0} of them, {:.1} MB, in copies of 128 MiB \
+                     and more), {under:.1} title pages written under ranges in flight ({under_big:.1} of them in \
+                     copies of 128 MiB and more; {under_pc:.1} more in copies in the PC's memory); left out now \
+                     (VICTORY_CARD_NO_MIRROR): {} MB; since the start {lazy} copies made without one ({} MB), {promoted} \
+                     of them given one later ({} MB)",
+                    unwritten >> 20,
+                    written >> 20,
+                    written_big >> 20,
+                    range_bytes / 1e6,
+                    big_range_bytes / 1e6,
+                    left_out >> 20,
+                    lazy_bytes >> 20,
+                    promoted_bytes >> 20,
                 );
             }
             {

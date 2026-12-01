@@ -939,6 +939,51 @@ fn plan_dirty_ranges<'a>(
     }
 }
 
+/// The runs of copies without a CPU mirror (`VICTORY_CARD_NO_MIRROR`), out of
+/// title memory into the submission's own memory: on the wide pool, as the
+/// refresh copied them into the mirror before, so the submitting thread does
+/// not take over that work.
+fn copy_from_title(runs: &[(usize, usize, usize)]) {
+    let pieces = title_pieces(runs, 1 << 20, 64);
+    if pieces.len() <= 1 {
+        for &(from, to, n) in runs {
+            crate::host::copy_mapped(to as *mut u8, from as *const u8, n, false);
+        }
+        return;
+    }
+    crate::land::each_under(pieces.len(), &|i: usize| {
+        for &(from, to, n) in &pieces[i] {
+            crate::host::copy_mapped(to as *mut u8, from as *const u8, n, false);
+        }
+    });
+}
+
+/// `runs` (source, destination, bytes) cut into pieces of work of about the
+/// same bytes, about `piece` each and at most `most` of them, in order; runs
+/// are cut across pieces where they must be.
+fn title_pieces(runs: &[(usize, usize, usize)], piece: usize, most: usize) -> Vec<Vec<(usize, usize, usize)>> {
+    let total: usize = runs.iter().map(|r| r.2).sum();
+    let tasks = total.div_ceil(piece.max(1)).clamp(1, most.max(1));
+    let share = total.div_ceil(tasks).max(1);
+    let mut pieces: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new()];
+    let mut filled = 0usize;
+    for &(mut from, mut to, mut n) in runs {
+        while n > 0 {
+            let take = n.min(share - filled);
+            if let Some(last) = pieces.last_mut() {
+                last.push((from, to, take));
+            }
+            (from, to, n, filled) = (from + take, to + take, n - take, filled + take);
+            if filled == share {
+                pieces.push(Vec::new());
+                filled = 0;
+            }
+        }
+    }
+    pieces.retain(|p| !p.is_empty());
+    pieces
+}
+
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)]) -> Option<Own> {
     let began = std::time::Instant::now();
@@ -953,29 +998,51 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
     }
     let memory = memory(host, summary.used)?;
     scratch.0.moves.reserve(plan.runs.len());
-    for ((shadow, _), copy) in dirty.iter().zip(&plan.copies) {
+    // Copies without a CPU mirror (`VICTORY_CARD_NO_MIRROR`): their runs are
+    // read out of title memory, with reads that survive missing pages.
+    let mut from_title: Vec<(usize, usize, usize)> = Vec::new();
+    // Where each copy's bytes come from, asked once for the whole take: a
+    // mirror made meanwhile does not change it for some runs and not others.
+    let sources: Vec<Option<usize>> = dirty.iter().map(|(shadow, _)| shadow.sends_from_title()).collect();
+    for (((shadow, _), copy), title) in dirty.iter().zip(&plan.copies).zip(&sources) {
         let copy_runs = plan.copy_runs(copy);
         if !copy_runs.is_empty() {
+            if let &Some(title) = title {
+                from_title.extend(copy_runs.iter().map(|&(a, to, n)| (title + a, memory.data + to as usize, n)));
+                continue;
+            }
             let from = shadow.card_data() as usize;
             scratch.0.moves.extend(copy_runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
         }
+    }
+    if !from_title.is_empty() {
+        copy_from_title(&from_title);
     }
     let chunk_plans = &scratch.0.chunk_plans;
     let copies = &plan.copies;
     let run_scatter = |i: usize| {
         let (dirty_idx, start, end, rel_bytes) = chunk_plans[i];
         let (shadow, ranges) = &dirty[dirty_idx];
-        let from = shadow.card_data() as usize;
+        let title = sources[dirty_idx];
+        let from = title.unwrap_or(shadow.card_data() as usize);
         let to = memory.data + copies[dirty_idx].pairs.0 as usize + rel_bytes as usize;
         let mut to = to as *mut [u32; 2];
         for &(a, b) in ranges[start..end].iter().filter(|&&(a, b)| short(a, b - a)) {
             for offset in (a..b).step_by(4) {
-                // SAFETY: inside the copy's mapping (its CPU side, which
-                // the thread that asked, and waits, alone writes in these
-                // ranges) and inside the memory, which has room for every
-                // pair, a piece of work's behind the last one's.
+                let word = if title.is_some() {
+                    // Title memory: a page may be missing (read as zeros).
+                    let mut word = 0u32;
+                    crate::host::copy_mapped((&raw mut word).cast(), (from + offset) as *const u8, 4, false);
+                    word
+                } else {
+                    // SAFETY: inside the copy's mapping (its CPU side, which
+                    // the thread that asked, and waits, alone writes in these
+                    // ranges).
+                    unsafe { ((from + offset) as *const u32).read_unaligned() }
+                };
+                // SAFETY: inside the memory, which has room for every pair,
+                // a piece of work's behind the last one's.
                 unsafe {
-                    let word = ((from + offset) as *const u32).read_unaligned();
                     to.write([offset as u32, word]);
                     to = to.add(1);
                 }
@@ -1132,6 +1199,32 @@ impl Own {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn title_pieces_cover_every_byte_once_in_order() {
+        let runs = [(1000, 50_000, 3_000_000), (9_000_000, 60_000_000, 10), (20_000_000, 70_000_000, 1_500_000)];
+        for (piece, most) in [(1 << 20, 64), (1 << 20, 2), (100, 1), (usize::MAX, 64)] {
+            let pieces = super::title_pieces(&runs, piece, most);
+            assert!(!pieces.is_empty() && pieces.len() <= most.max(1));
+            let flat: Vec<(usize, usize, usize)> = pieces.iter().flatten().copied().collect();
+            let mut want = runs.iter().map(|r| (r.0, r.1, r.2)).collect::<Vec<_>>().into_iter();
+            let (mut cur, mut left) = want.next().map(|r| ((r.0, r.1), r.2)).unwrap();
+            for (from, to, n) in flat {
+                assert!(n > 0);
+                assert_eq!((from, to), cur, "pieces follow the runs in order");
+                assert!(n <= left);
+                left -= n;
+                cur = (cur.0 + n, cur.1 + n);
+                if left == 0 && let Some(r) = want.next() {
+                    (cur, left) = ((r.0, r.1), r.2);
+                }
+            }
+            assert_eq!(left, 0, "every byte of the last run");
+            assert!(want.next().is_none(), "every run");
+        }
+        assert!(super::title_pieces(&[], 1 << 20, 64).is_empty());
+    }
+
     use super::{
         COPY_TASK_BYTES, PARALLEL_COPY_MIN_BYTES, PARALLEL_COPY_MIN_RUNS, PARALLEL_COPY_SMALL_BYTES,
         pack_copy_tasks, parallel_copy_work,
