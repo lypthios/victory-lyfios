@@ -190,12 +190,78 @@ enum CardCpu {
 struct LazyMirror {
     address: usize,
     size: u64,
+    /// The bytes reserved at `address` (`size` rounded up to 64 KiB), as a
+    /// placeholder if `placeholder`: a file's view can then take its place
+    /// when the mirror is made.
+    reserved: usize,
+    placeholder: bool,
+    /// The file the mirror is in, once made, if AMRE's vault gave it one
+    /// (the keeper first: the vault forgets the view before it is unmapped).
+    file: Mutex<Option<(crate::amre::vault::Kept, crate::fileback::MappedStorage)>>,
     /// Whether the pages are committed and hold the mirror.
     committed: std::sync::atomic::AtomicBool,
     /// Held shared by a refresh that leaves the mirror out, exclusive while
     /// it is made: a refresh never skips bytes the fill missed.
     gate: RwLock<()>,
 }
+
+impl LazyMirror {
+    /// Puts memory at the mirror's address, under its gate held exclusive:
+    /// a file's view where the reservation is a placeholder and AMRE's
+    /// vault admits the file (no private commit, and the vault's cold tier
+    /// knows it), process memory otherwise. Whether there is memory now.
+    fn make(&self) -> bool {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualAlloc2,
+        };
+        let at = self.address as *mut u8;
+        if self.placeholder
+            && let Some(folder) = CPU_MIRROR_FILES.get()
+            && crate::amre::vault::admit(folder, self.size, FILE_CPU_BYTES.load(Ordering::Relaxed))
+        {
+            match crate::fileback::MappedStorage::new_at(folder, self.reserved, at) {
+                Ok(storage) => {
+                    FILE_CPU_BYTES.fetch_add(self.size, Ordering::Relaxed);
+                    LAZY_FILED.fetch_add(self.size, Ordering::Relaxed);
+                    let kept = crate::amre::vault::keep(at, self.reserved);
+                    *self.file.lock().unwrap_or_else(|e| e.into_inner()) = Some((kept, storage));
+                    return true;
+                }
+                Err(error) => {
+                    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !SAID.swap(true, Ordering::Relaxed) {
+                        tracing::warn!(%error, "a late CPU mirror gets no file; process memory instead");
+                    }
+                }
+            }
+        }
+        // SAFETY: our own reservation of `reserved` bytes at `at`, a
+        // placeholder replaced whole or plain address space committed.
+        let made = unsafe {
+            if self.placeholder {
+                VirtualAlloc2(
+                    std::ptr::null_mut(),
+                    at.cast(),
+                    self.reserved,
+                    MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
+                    PAGE_READWRITE,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            } else {
+                VirtualAlloc(at.cast(), self.reserved, MEM_COMMIT, PAGE_READWRITE)
+            }
+        };
+        if made.is_null() {
+            return false;
+        }
+        PRIVATE_CPU_BYTES.fetch_add(self.size, Ordering::Relaxed);
+        true
+    }
+}
+
+/// Since the start: the bytes of mirrors made late that went to files.
+pub(crate) static LAZY_FILED: AtomicU64 = AtomicU64::new(0);
 
 /// `VICTORY_CARD_NO_MIRROR=1` (off by default): card copies made from here on
 /// keep no CPU mirror until shaders are declared to write them
@@ -283,6 +349,13 @@ impl Drop for CardCpu {
             FILE_CPU_BYTES.fetch_sub(*size, Ordering::Relaxed);
         } else if let Self::Lazy(lazy) = self {
             use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            let file = lazy.file.get_mut().unwrap_or_else(|e| e.into_inner()).take();
+            if file.is_some() {
+                // The view's end frees the address it took from the placeholder.
+                drop(file);
+                FILE_CPU_BYTES.fetch_sub(lazy.size, Ordering::Relaxed);
+                return;
+            }
             // SAFETY: the base of this mirror's reservation, released once.
             unsafe { VirtualFree(lazy.address as *mut _, 0, MEM_RELEASE) };
             if lazy.committed.load(Ordering::Acquire) {
@@ -296,15 +369,39 @@ impl CardCpu {
     /// A [`LazyMirror`] of `size` bytes: address space reserved, nothing
     /// committed.
     fn reserve(size: u64) -> Option<(Self, *mut u8)> {
-        use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc};
-        // SAFETY: a fresh reservation of ours, released when the mirror drops.
-        let data = unsafe { VirtualAlloc(std::ptr::null(), usize::try_from(size).ok()?, MEM_RESERVE, PAGE_NOACCESS) };
+        use windows_sys::Win32::System::Memory::{MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, VirtualAlloc, VirtualAlloc2};
+        let reserved = usize::try_from(size).ok()?.checked_next_multiple_of(1 << 16)?;
+        // A placeholder where there is a folder for mirrors' files: the
+        // mirror, if it is made, can then be a file's view at this address
+        // (v0.4: made in process memory, a late mirror was private commit
+        // where an early one, `CardCpu::File`, was none).
+        let mut placeholder = CPU_MIRROR_FILES.get().is_some();
+        let mut data = std::ptr::null_mut();
+        if placeholder {
+            // SAFETY: a fresh reservation of ours, released when the mirror drops.
+            data = unsafe {
+                VirtualAlloc2(std::ptr::null_mut(), std::ptr::null(), reserved, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0)
+            };
+        }
+        if data.is_null() {
+            placeholder = false;
+            // SAFETY: as above.
+            data = unsafe { VirtualAlloc(std::ptr::null(), reserved, MEM_RESERVE, PAGE_NOACCESS) };
+        }
         if data.is_null() {
             return None;
         }
         LAZY_MIRRORS[0].fetch_add(1, Ordering::Relaxed);
         LAZY_MIRRORS[1].fetch_add(size, Ordering::Relaxed);
-        let lazy = LazyMirror { address: data as usize, size, committed: Default::default(), gate: RwLock::new(()) };
+        let lazy = LazyMirror {
+            address: data as usize,
+            size,
+            reserved,
+            placeholder,
+            file: Mutex::new(None),
+            committed: Default::default(),
+            gate: RwLock::new(()),
+        };
         Some((Self::Lazy(lazy), data.cast()))
     }
 }
@@ -8051,17 +8148,13 @@ impl Shadow {
             if lazy.committed.load(Ordering::Acquire) {
                 return;
             }
-            use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
             let size = usize::try_from(lazy.size).unwrap_or(usize::MAX);
-            // SAFETY: inside our own reservation of `size` bytes.
-            let at = unsafe { VirtualAlloc(lazy.address as *const _, size, MEM_COMMIT, PAGE_READWRITE) };
-            if at.is_null() {
+            if !lazy.make() {
                 crate::host::fail(format_args!(
                     "VICTORY_CARD_NO_MIRROR: no memory to give a copy of {} MB its mirror (the PC's commit is used up)",
                     lazy.size >> 20
                 ));
             }
-            PRIVATE_CPU_BYTES.fetch_add(lazy.size, Ordering::Relaxed);
             let len = (self.len as usize).min(size);
             crate::host::copy_mapped(lazy.address as *mut u8, self.start as *const u8, len, false);
             lazy.committed.store(true, Ordering::Release);
@@ -11830,5 +11923,102 @@ mod overlapping_tests {
         for_each_overlapping(u64::MAX - 1, 4096, |_| seen += 1);
         assert_eq!(seen, 0);
         assert!(peek_overlapping(u64::MAX - 1, 4096).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod lazy_mirror_tests {
+    use super::{CardCpu, FILE_CPU_BYTES, LAZY_FILED, PRIVATE_CPU_BYTES, cpu_mirror_files};
+    use std::sync::atomic::Ordering;
+
+    /// What a mirror left out costs the process, what one made late costs
+    /// (in process memory, and as a file's view where there is a folder for
+    /// them), and how long making one takes. Sets the mirrors' folder for
+    /// the process, so it wants one of its own:
+    /// `cargo test --release -p victory-gpu --lib a_late_mirror -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement, not a check; a process of its own"]
+    fn a_late_mirror_costs_nothing_until_made_and_no_private_commit_in_a_file() {
+        const EACH: u64 = 8 << 20;
+        const COUNT: usize = 64;
+        let mb = |b: u64| (b >> 20) as i64;
+        let look = || {
+            let (working, private) = crate::procmem::process_memory();
+            [mb(private), mb(working)]
+        };
+        let fill = |data: *mut u8, seed: u8| {
+            // SAFETY: a live mapping of EACH bytes of ours.
+            unsafe { (0..EACH as usize).step_by(4096).for_each(|at| data.add(at).write_volatile(seed.wrapping_add(at as u8))) };
+        };
+        let lazy = |cpu: &CardCpu| match cpu {
+            // (As `Shadow::ensure_mirror` does, without a copy to fill it from.)
+            CardCpu::Lazy(lazy) => lazy.make() && !lazy.committed.swap(true, Ordering::AcqRel),
+            _ => panic!("not a lazy mirror"),
+        };
+        let delta = |a: [i64; 2], b: [i64; 2]| [b[0] - a[0], b[1] - a[1]];
+
+        // No folder yet: late mirrors are process memory.
+        let start = look();
+        let plain: Vec<_> = (0..COUNT).map(|_| CardCpu::reserve(EACH).expect("address space")).collect();
+        let reserved = look();
+        for (cpu, data) in plain.iter().take(COUNT / 4) {
+            assert!(lazy(cpu));
+            fill(*data, 3);
+        }
+        let made = look();
+        println!("no folder: {COUNT} mirrors of 8 MiB left out: private {:+} MB, working set {:+} MB", delta(start, reserved)[0], delta(start, reserved)[1]);
+        println!("no folder: {} of them made late and filled: private {:+} MB, working set {:+} MB", COUNT / 4, delta(reserved, made)[0], delta(reserved, made)[1]);
+        assert_eq!(PRIVATE_CPU_BYTES.load(Ordering::Relaxed), EACH * (COUNT as u64 / 4));
+        drop(plain);
+        assert_eq!(PRIVATE_CPU_BYTES.load(Ordering::Relaxed), 0);
+        let freed = look();
+        println!("no folder: all dropped: private {:+} MB against the start", delta(start, freed)[0]);
+
+        // With the folder: placeholders, and a file's view when made.
+        let folder = tempfile::tempdir().unwrap();
+        cpu_mirror_files(folder.path().to_path_buf()).unwrap();
+        let start = look();
+        let filed: Vec<_> = (0..COUNT).map(|_| CardCpu::reserve(EACH).expect("address space")).collect();
+        let reserved = look();
+        let began = std::time::Instant::now();
+        for (cpu, _) in filed.iter().take(COUNT / 4) {
+            assert!(lazy(cpu));
+        }
+        let making = began.elapsed();
+        let began = std::time::Instant::now();
+        for (i, (_, data)) in filed.iter().take(COUNT / 4).enumerate() {
+            fill(*data, i as u8);
+        }
+        let filling = began.elapsed();
+        let made = look();
+        println!("folder: {COUNT} mirrors left out: private {:+} MB, working set {:+} MB", delta(start, reserved)[0], delta(start, reserved)[1]);
+        println!(
+            "folder: {} made late as files and filled: private {:+} MB, working set {:+} MB; making {:.2} ms each, first touch {:.2} ms each",
+            COUNT / 4,
+            delta(reserved, made)[0],
+            delta(reserved, made)[1],
+            making.as_secs_f64() * 1e3 / (COUNT / 4) as f64,
+            filling.as_secs_f64() * 1e3 / (COUNT / 4) as f64,
+        );
+        assert_eq!(FILE_CPU_BYTES.load(Ordering::Relaxed), EACH * (COUNT as u64 / 4));
+        assert_eq!(LAZY_FILED.load(Ordering::Relaxed), EACH * (COUNT as u64 / 4));
+        assert_eq!(PRIVATE_CPU_BYTES.load(Ordering::Relaxed), 0);
+        // What was written is what is read, at the address handed out first.
+        for (i, (_, data)) in filed.iter().take(COUNT / 4).enumerate() {
+            // SAFETY: a live view of EACH bytes of ours.
+            let byte = unsafe { data.add(5 * 4096).read_volatile() };
+            assert_eq!(byte, (i as u8).wrapping_add((5usize * 4096) as u8));
+        }
+        // An eager file mirror of the same bytes, for comparison.
+        let eager: Vec<_> = (0..COUNT)
+            .map(|_| crate::fileback::MappedStorage::new(folder.path(), EACH as usize).unwrap())
+            .map(|mut s| { fill(s.as_mut_ptr(), 9); s })
+            .collect();
+        let with_eager = look();
+        println!("folder: {COUNT} eager file mirrors filled, as without the switch: private {:+} MB, working set {:+} MB", delta(made, with_eager)[0], delta(made, with_eager)[1]);
+        drop(eager);
+        drop(filed);
+        assert_eq!(FILE_CPU_BYTES.load(Ordering::Relaxed), 0);
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 0, "no file is left behind");
     }
 }

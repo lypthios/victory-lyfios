@@ -11,8 +11,8 @@ use std::path::Path;
 
 use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
-    PAGE_READWRITE, UnmapViewOfFile,
+    CreateFileMappingW, FILE_MAP_WRITE, MEM_REPLACE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+    MapViewOfFile3, PAGE_READWRITE, UnmapViewOfFile,
 };
 
 pub(crate) struct MappedStorage {
@@ -23,6 +23,20 @@ pub(crate) struct MappedStorage {
 
 impl MappedStorage {
     pub(crate) fn new(folder: &Path, len: usize) -> io::Result<Self> {
+        Self::make(folder, len, None)
+    }
+
+    /// As [`MappedStorage::new`], with the view put where a placeholder of
+    /// exactly `len` bytes (a multiple of the page size) is reserved at
+    /// `at`: the pointer others hold to that address stays good, and nothing
+    /// else can take the address in between (a mirror made late,
+    /// `crate::shadow`'s `LazyMirror`). On an error the placeholder is as
+    /// it was.
+    pub(crate) fn new_at(folder: &Path, len: usize, at: *mut u8) -> io::Result<Self> {
+        Self::make(folder, len, Some(at))
+    }
+
+    fn make(folder: &Path, len: usize, place: Option<*mut u8>) -> io::Result<Self> {
         if len == 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty file-backed CPU storage"));
         }
@@ -35,7 +49,21 @@ impl MappedStorage {
             if section.is_null() {
                 return Err(io::Error::last_os_error());
             }
-            let at = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, len);
+            let at = match place {
+                None => MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, len),
+                // The placeholder is replaced whole or not at all.
+                Some(place) => MapViewOfFile3(
+                    section,
+                    std::ptr::null_mut(),
+                    place.cast(),
+                    0,
+                    len,
+                    MEM_REPLACE_PLACEHOLDER,
+                    PAGE_READWRITE,
+                    std::ptr::null_mut(),
+                    0,
+                ),
+            };
             let error = at.Value.is_null().then(io::Error::last_os_error);
             CloseHandle(section);
             if let Some(error) = error {
@@ -79,6 +107,42 @@ mod tests {
             assert_eq!(*byte, i.wrapping_mul(71) as u8);
         }
         drop(stored);
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 0);
+    }
+
+    /// A view put over a placeholder is at the placeholder's address, holds
+    /// what is written, and leaves the address free again when dropped.
+    #[test]
+    fn a_view_takes_the_place_of_a_placeholder() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_FREE, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualAlloc2, VirtualQuery,
+        };
+        let folder = tempfile::tempdir().unwrap();
+        let len = 3 * 65536;
+        // SAFETY: a fresh reservation of ours.
+        let hole = unsafe {
+            VirtualAlloc2(std::ptr::null_mut(), std::ptr::null(), len, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0)
+        };
+        assert!(!hole.is_null());
+        // A length that is not the placeholder's is refused, and the
+        // placeholder stays.
+        assert!(MappedStorage::new_at(folder.path(), len - 65536, hole.cast()).is_err());
+        let mut stored = MappedStorage::new_at(folder.path(), len, hole.cast()).unwrap();
+        assert_eq!(stored.as_mut_ptr(), hole.cast());
+        // SAFETY: the view owns exactly len writable bytes until stored drops.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(stored.as_mut_ptr(), len) };
+        assert!(bytes.iter().all(|&v| v == 0));
+        bytes[len - 1] = 7;
+        assert_eq!(bytes[len - 1], 7);
+        drop(stored);
+        // The view's end freed the address.
+        // SAFETY: a query of an address, into a struct of ours.
+        let state = unsafe {
+            let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            VirtualQuery(hole, &mut info, size_of::<MEMORY_BASIC_INFORMATION>());
+            info.State
+        };
+        assert_eq!(state, MEM_FREE);
         assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 0);
     }
 
