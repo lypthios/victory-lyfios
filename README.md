@@ -99,6 +99,20 @@ a particular PC is built in.
 
 ## Using it from a launcher
 
+A launcher that starts VIctory forks with `victory run <exe> --execute --console <c>`
+and sets only folders (`VICTORY_CONFIG`, `VICTORY_CACHE_DIR`, `VICTORY_DATA_DIR`),
+as XSEmu does for a runner added from a repository, gets what `victory play`
+gives: this fork takes such a start through `play`, with the launcher's folder
+for this runner (the one its data folder lies in) as `VICTORY_HOME`. So the F1
+menu's saved settings, DLSS, frame generation, the logs and the recommended
+profile apply, and NVIDIA's files are looked for in `nvidia-sdk\Streamline\bin\x64`
+of that folder. A start with any `VICTORY_...` switch in its environment, or
+with `VICTORY_HOME`, stays a plain `run` (`VICTORY_RUN_PLAIN=1` is enough).
+
+XSEmu notices that the BCPack tables are not in this repository and fetches
+them itself for every build, so adding the repository's address there is all
+an installation or an update takes.
+
 The command line, the Cargo layout (`-p victory`, the `diagnostics` feature),
 `victory play` and its options, `VICTORY_HOME` / `VICTORY_CACHE_DIR` /
 `VICTORY_DATA_DIR`, `victory-settings.txt`, F1 and F3 are upstream's, so a

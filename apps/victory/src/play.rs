@@ -195,6 +195,31 @@ fn stale_switch(name: &str) -> bool {
     name.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("VICTORY_")) && !KEPT.iter().any(|kept| name.eq_ignore_ascii_case(kept))
 }
 
+/// Whether a `victory run <exe> --execute` is a launcher's plain start, to be taken through
+/// `play`: no `VICTORY_HOME` (a start that names one knows `play` and would have used it), a
+/// data folder or a configuration file named (a launcher's own folders), and not one switch in
+/// the environment beside the paths `play` keeps. Any switch at all (`scripts\play-nvidia.ps1`
+/// sets dozens; `VICTORY_RUN_PLAIN=1` is as good as any) leaves `run` what it always was: a
+/// start with exactly the environment it was given.
+pub(crate) fn launcher_start(
+    get: impl Fn(&str) -> Option<std::ffi::OsString>,
+    names: impl Iterator<Item = std::ffi::OsString>,
+) -> bool {
+    let set = |name: &str| get(name).is_some_and(|v| !v.is_empty());
+    !set("VICTORY_HOME")
+        && (set("VICTORY_DATA_DIR") || set("VICTORY_CONFIG"))
+        && !names.into_iter().any(|name| stale_switch(&name.to_string_lossy()))
+}
+
+/// Where such a start keeps what `play` keeps (the F1 menu's file, the logs, NVIDIA's files in
+/// `nvidia-sdk`): the folder the launcher's data folder lies in, its own folder for this runner.
+/// `None` without one: `play`'s own default then.
+pub(crate) fn launcher_home(data_dir: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let data = PathBuf::from(data_dir.filter(|d| !d.is_empty())?);
+    let parent = data.parent()?;
+    (data.is_absolute() && parent.parent().is_some()).then(|| parent.to_path_buf())
+}
+
 const FG_TYPES: [&str; 4] = ["auto", "dlss", "fsr", "fsr4"];
 /// Not a switch: what `settings` turned off for want of DLSS, for `prepare` to say and take out.
 const NO_DLSS_NOTE: &str = "VICTORY_MENU_NO_DLSS_NOTE";
@@ -2122,6 +2147,46 @@ VICTORY_MENU_S_RES=360
         let (s, _) = settings(&o, &[], Some(Path::new(r"C:\nvidia")));
         assert_eq!(s.get("VICTORY_TEXTURE_ROOM_PERCENT").map(String::as_str), Some("92"));
         assert!(!s.contains_key("VICTORY_FRAMEGEN_ROOM_RESERVE"));
+    }
+
+    /// A launcher's plain `run --execute` goes through `play`; a start with any switch, or one
+    /// that names `VICTORY_HOME`, stays a plain `run`.
+    #[test]
+    fn a_launchers_plain_start_is_told_from_a_start_with_switches() {
+        use std::ffi::OsString;
+        let ask = |vars: &[(&str, &str)]| {
+            let vars: Vec<(String, OsString)> = vars.iter().map(|(k, v)| ((*k).to_owned(), OsString::from(v))).collect();
+            let names: Vec<OsString> = vars.iter().map(|(k, _)| OsString::from(k)).collect();
+            launcher_start(|name| vars.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()), names.into_iter())
+        };
+        // What a launcher sets for a source-built VIctory: three paths, and the system's own variables.
+        let launcher = [("PATH", "x"), ("VICTORY_CONFIG", r"D:\r\data\victory.toml"), ("VICTORY_CACHE_DIR", r"D:\r\cache"), ("VICTORY_DATA_DIR", r"D:\r\data")];
+        assert!(ask(&launcher));
+        assert!(ask(&[("VICTORY_DATA_DIR", r"D:\r\data")]));
+        // The script launcher's start, or anyone's with a switch: as given.
+        let mut scripted = launcher.to_vec();
+        scripted.push(("VICTORY_DLSS", "1"));
+        assert!(!ask(&scripted));
+        let mut plain = launcher.to_vec();
+        plain.push(("victory_run_plain", "1"));
+        assert!(!ask(&plain));
+        // One that names VICTORY_HOME knows `play`.
+        let mut homed = launcher.to_vec();
+        homed.push(("VICTORY_HOME", r"D:\r"));
+        assert!(!ask(&homed));
+        // No folder of a launcher's at all: a developer's `victory run`.
+        assert!(!ask(&[("PATH", "x")]));
+        assert!(!ask(&[("VICTORY_DATA_DIR", "")]));
+    }
+
+    #[test]
+    fn a_launchers_home_is_the_folder_its_data_folder_lies_in() {
+        use std::ffi::OsStr;
+        assert_eq!(launcher_home(Some(OsStr::new(r"D:\runners\x\data"))), Some(PathBuf::from(r"D:\runners\x")));
+        assert_eq!(launcher_home(Some(OsStr::new(r"D:\data"))), None);
+        assert_eq!(launcher_home(Some(OsStr::new(r"data"))), None);
+        assert_eq!(launcher_home(Some(OsStr::new(""))), None);
+        assert_eq!(launcher_home(None), None);
     }
 
     /// The recommended profile names AMRE's mode and its budget controller,

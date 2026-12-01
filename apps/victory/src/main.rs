@@ -612,6 +612,27 @@ fn main() -> Result<()> {
     // Started with nothing after its name (a double click): play.
     let bare = std::env::args_os().len() == 1;
     let cli = if bare && cfg!(windows) { Cli::parse_from(["victory", "play"]) } else { Cli::parse() };
+    // A launcher that knows VIctory by `victory run <exe> --execute --console <c>` alone, and
+    // sets no switch of its own: that start goes through `play`, so that the F1 menu's saved
+    // settings, DLSS, frame generation, the logs and this fork's recommended profile are what
+    // they are for a start by `victory play` (`play::launcher_start` says when, and how not).
+    #[cfg(windows)]
+    let cli = match &cli.command {
+        Command::Run { exe, unimplemented: Unimplemented::Trap, strict: false, execute: true, console, title_args }
+            if title_args.is_empty() && play::launcher_start(|name| std::env::var_os(name), std::env::vars_os().map(|(name, _)| name)) =>
+        {
+            if let Some(home) = play::launcher_home(std::env::var_os("VICTORY_DATA_DIR").as_deref()) {
+                // SAFETY: called before any other thread is started.
+                unsafe { std::env::set_var("VICTORY_HOME", home) };
+            }
+            let mut args = vec![std::ffi::OsString::from("victory"), "play".into(), exe.clone().into_os_string()];
+            if matches!(console, Console::SeriesS) {
+                args.push("--series-s".into());
+            }
+            Cli::parse_from(args)
+        }
+        _ => cli,
+    };
     // Play puts its settings into the environment and names its log file
     // before anything else is set up.
     #[cfg(windows)]
