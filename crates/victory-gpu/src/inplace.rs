@@ -492,6 +492,12 @@ pub(crate) fn gone(window: bool, bytes: u64) {
     STATS[at + 1].fetch_sub(bytes, Ordering::Relaxed);
 }
 
+/// The bytes of title memory in place now, windows and buffers: no host
+/// copy stands for them (for AMRE's lines).
+pub(crate) fn placed_bytes() -> u64 {
+    STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed)
+}
+
 /// Whether anything is in place at all (a quick look, for callers that
 /// would have to ask the system for a range first).
 pub(crate) fn holds_any() -> bool {

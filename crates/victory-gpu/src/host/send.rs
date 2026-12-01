@@ -367,7 +367,15 @@ fn kept() -> u64 {
 pub(super) fn trim() {
     let critical = crate::residency::critical_commit();
     let free = if critical { 0 } else { crate::residency::physical_free() };
-    let line = trim_line(critical, &SEEN.lock().unwrap_or_else(|e| e.into_inner()), free, kept());
+    // (AMRE's staging module: a shorter window of the same sweeps while the
+    // PC's memory is short and no burst is under way; the whole one otherwise.)
+    let seen = {
+        let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let window = crate::amre::staging_window(keep_sweeps());
+        WINDOW_NOW.store(window as u64, Ordering::Relaxed);
+        newest(&seen, window)
+    };
+    let line = trim_line(critical, &seen, free, kept());
     let going: Vec<Memory> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         let sizes: Vec<u64> = spare.iter().map(|m| m.size).collect();
@@ -380,6 +388,21 @@ pub(super) fn trim() {
     if critical {
         SPARE_PLANS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
+}
+
+/// The window the last trim kept by, in sweeps.
+static WINDOW_NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The newest `window` sweeps of `seen`, in their order.
+fn newest(seen: &std::collections::VecDeque<Sweep>, window: usize) -> std::collections::VecDeque<Sweep> {
+    seen.iter().skip(seen.len().saturating_sub(window)).copied().collect()
+}
+
+/// For AMRE's lines: the bytes of spare send memory held now, and the
+/// window of the last trim.
+pub(super) fn spare_now() -> [u64; 2] {
+    let spare: u64 = SPARE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|m| m.size).sum();
+    [spare, WINDOW_NOW.load(Ordering::Relaxed)]
 }
 
 /// What a trim keeps ([`staying`]).
@@ -1357,6 +1380,67 @@ mod tests {
         // Beyond that, the smallest others within the room the free RAM gives.
         assert_eq!(staying(&sizes, &line(small, 0, 40 * MIB)), [false, false, true, true]);
         assert_eq!(staying(&sizes, &line(small, 0, CAP)), [true; 4]);
+    }
+
+    /// AMRE v0.3's staging window on a synthetic burst: a load that had
+    /// 448 MiB of send memory in use at once ends, and play goes on with
+    /// 112 MiB. Second by second, what the trims keep of the spares with the
+    /// layer's window of ten sweeps and with the three of a critical state.
+    #[test]
+    fn a_shorter_window_lets_a_bursts_leftovers_go_sooner_and_keeps_what_play_uses() {
+        let made = |counts: &[(u64, u32)]| -> (Vec<u64>, [u32; CLASSES], u64) {
+            let mut sizes = Vec::new();
+            let mut most = [0; CLASSES];
+            for &(size, n) in counts {
+                sizes.extend(std::iter::repeat_n(size, n as usize));
+                most[class(size)] += n;
+            }
+            let bytes = sizes.iter().sum();
+            (sizes, most, bytes)
+        };
+        let (burst_sizes, burst_most, burst_bytes) = made(&[(64 * MIB, 4), (32 * MIB, 4), (8 * MIB, 8)]);
+        let (play_sizes, play_most, play_bytes) = made(&[(64 * MIB, 1), (32 * MIB, 1), (8 * MIB, 2)]);
+        assert_eq!((burst_bytes / MIB, play_bytes / MIB), (448, 112));
+        // 0.7 GiB of RAM free, as in the sessions: next to no room beyond the window.
+        let free = 700 * MIB;
+        let run = |window: usize| -> (Vec<u64>, Vec<u64>) {
+            let mut seen = VecDeque::new();
+            // The burst's last ten seconds, then play. The spares: all the
+            // burst made, less what play has out.
+            for _ in 0..10 {
+                remember(&mut seen, Sweep { most: burst_most, need: burst_bytes, out: burst_bytes }, 10);
+            }
+            let mut spare = burst_sizes.clone();
+            for size in &play_sizes {
+                let at = spare.iter().position(|s| s == size).unwrap();
+                spare.swap_remove(at);
+            }
+            let mut held = Vec::new();
+            for _ in 0..14 {
+                remember(&mut seen, Sweep { most: play_most, need: play_bytes, out: play_bytes }, 10);
+                spare = trimmed(spare, &trim_line(false, &newest(&seen, window), free, CAP));
+                held.push(spare.iter().sum::<u64>() / MIB);
+            }
+            spare.sort_unstable();
+            (held, spare)
+        };
+        let (whole, whole_left) = run(10);
+        let (short, short_left) = run(3);
+        // Both end with the same spares: what play uses is kept by either.
+        assert_eq!(whole_left, short_left);
+        assert!(short.iter().zip(&whole).all(|(s, w)| s <= w), "never more held: {short:?} against {whole:?}");
+        let (sum_whole, sum_short): (u64, u64) = (whole.iter().sum(), short.iter().sum());
+        let settled = |held: &[u64]| held.iter().position(|&h| h == *held.last().unwrap()).unwrap() + 1;
+        eprintln!(
+            "staging window: spare send memory after a 448 MiB burst, MiB by second: window 10 {whole:?} ({sum_whole} MiB s, settled after {} s); \
+             window 3 {short:?} ({sum_short} MiB s, settled after {} s)",
+            settled(&whole),
+            settled(&short)
+        );
+        assert_eq!((settled(&whole), settled(&short)), (10, 3));
+        // The leftovers (160 MiB here) go seven seconds sooner; the peak is the burst's own either way.
+        assert_eq!((whole[0], short[0], *whole.last().unwrap()), (336, 336, 176));
+        assert_eq!(sum_whole - sum_short, 160 * 7);
     }
 
     #[test]

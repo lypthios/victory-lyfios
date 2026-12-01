@@ -163,7 +163,8 @@ pub(crate) struct Shadow {
 enum CardCpu {
     Shared(ID3D12Resource),
     Private { address: usize, size: u64 },
-    File { _storage: crate::fileback::MappedStorage, size: u64 },
+    /// (`_kept` first: the vault forgets the view before it is unmapped.)
+    File { _kept: crate::amre::vault::Kept, _storage: crate::fileback::MappedStorage, size: u64 },
 }
 
 pub(crate) static PRIVATE_CPU_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -187,12 +188,16 @@ impl CardCpu {
     fn allocate(size: u64) -> Option<(Self, *mut u8)> {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         if Self::private_enabled() {
-            if let Some(folder) = CPU_MIRROR_FILES.get() {
+            // (AMRE's vault may turn a file down: its limit, the disk's room.)
+            if let Some(folder) = CPU_MIRROR_FILES.get()
+                && crate::amre::vault::admit(folder, size, FILE_CPU_BYTES.load(Ordering::Relaxed))
+            {
                 match crate::fileback::MappedStorage::new(folder, usize::try_from(size).ok()?) {
                     Ok(mut storage) => {
                         let data = storage.as_mut_ptr();
                         FILE_CPU_BYTES.fetch_add(size, Ordering::Relaxed);
-                        return Some((Self::File { _storage: storage, size }, data));
+                        let kept = crate::amre::vault::keep(data, size as usize);
+                        return Some((Self::File { _kept: kept, _storage: storage, size }, data));
                     }
                     Err(error) => {
                         static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

@@ -45,15 +45,43 @@ deferred release). AMRE adds one coordinating view over them:
   again within seconds is kept a while (at most 256 MB in all, only while
   nothing presses).
 - **Predictor**: measures which textures come back after they were let go.
+- **Vault** (v0.3): the keeper of the file-backed store. The CPU mirrors of
+  two-sided buffer copies already live in temporary files of the session
+  (`VICTORY_CARD_CPU_FILE=1`, about 1 GB in play: commit not charged). The
+  vault gives them a limit and a check of the disk's room, and a cold tier:
+  while the PC's memory is short it takes idle mirrors' pages out of the
+  working set, measures what came back, and leaves a mirror that is in use
+  alone for a time that doubles each time. Nothing else goes to a file:
+  title memory is the title's own and hot, and one-sided copies are what
+  the card reads.
+- **Staging window** (v0.3): while memory is short and no burst of loading
+  is under way, spare send memory is kept by what the last 3 to 5 seconds
+  used instead of the last 10, so a load's leftovers go sooner.
+- **Dropped draws by cause** (v0.3): the panel tells draws waiting for a
+  pipeline from failed ones and from those left out on purpose.
+- **Process memory, named again** (v0.3): measured on the card, each byte
+  of GPU memory in use (the card's own or shared) is a byte of the
+  process's private commit. The `process memory:` line says what is left
+  unnamed with that counted.
 
-The F3 panel shows four lines while AMRE is on:
+The F3 panel shows six lines while AMRE is on:
 
 ```
 AMRE: ADAPTIVE
 MEMORY PRESSURE: NORMAL
 BUDGET CONTROLLER: ACTIVE
-RECLAIMED: 0 MB  EARLY 0
+RECLAIMED: 0 MB  EARLY 0 MB
+FILE: 0 MB  COLD 0 MB  HOT 0
+STAGING: 0 MB  IN PLACE 0 MB
 ```
+
+`RECLAIMED` is cumulative (what the trims gave back since the start, `EARLY`
+the part AMRE asked for early). `FILE` is now: bytes in files, which
+cost no commit. `COLD` is the part of them out of the working set as last
+measured: physical memory given back, not the same thing as the commit.
+`HOT` counts mirrors found in use after being taken out. `STAGING` is spare
+send and texture staging memory held now. `IN PLACE` is title memory with no
+host copy (upstream's in-place paths; 0 unless they are switched on).
 
 What AMRE does **not** do, by design of its review: it does not change the
 budget the layer reads, does not evict anything, writes nothing derived from
@@ -72,6 +100,9 @@ or stability gain of this version has been measured in a game.**
 | `VICTORY_AMRE` | `0`, `observe`, `adaptive` | `adaptive` | off / numbers only / may act |
 | `VICTORY_AMRE_BUDGET` | `0`, `1` | `1` | the budget controller may act (adaptive mode only) |
 | `VICTORY_AMRE_PREDICT` | `0`, `1` | off | the predictor (observe or adaptive) |
+| `VICTORY_AMRE_VAULT` | `0`, `1` | `1` | the vault's limit and cold tier (adaptive mode only) |
+| `VICTORY_AMRE_VAULT_MB` | a number | `20480` | the most the files may hold |
+| `VICTORY_AMRE_STAGING` | `0`, `1` | `1` | the shorter staging window under pressure (adaptive mode only) |
 | `VICTORY_AMRE_LOG_DIR` | an absolute folder outside any source tree | none | where the JSONL file goes |
 
 `victory play` (what a launcher starts) applies the recommended profile:

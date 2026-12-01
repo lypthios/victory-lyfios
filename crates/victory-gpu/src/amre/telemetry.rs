@@ -286,6 +286,8 @@ pub(crate) fn look(noticed: bool) {
     if super::predict::on() {
         super::predict::tick(now_ms);
     }
+    // The vault's pass over file-backed mirrors (v0.3), a bounded part a look.
+    super::vault_pass();
     let mut guard = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
     let engine = guard.get_or_insert_with(|| Engine { started_ms: now_ms, frames_before: vec![0; BUCKETS], ..Engine::default() });
     if engine.lines != 0 && now_ms < engine.last_line_ms + 1000 {
@@ -345,6 +347,23 @@ pub(crate) fn look(noticed: bool) {
     line.u("reclaimed_early_bytes", counted(T::ReclaimedEarly));
     line.u("trims", counted(T::Trims));
     line.u("trims_early", counted(T::TrimsEarly));
+    // v0.3. Measured, each a different thing: bytes in files now (commit not
+    // charged), of them out of the working set (physical memory given back),
+    // since the start taken out and found back; spare staging held now; bytes
+    // of title memory in place (no host copy).
+    let vault = super::vault::numbers();
+    line.u("vault_file_bytes", vault.file);
+    line.u("vault_cold_bytes", vault.cold);
+    line.u("vault_taken_bytes", vault.taken);
+    line.u("vault_back_bytes", vault.back);
+    line.u("vault_held_mirrors", vault.held);
+    line.u("vault_refused_limit", vault.refused[0]);
+    line.u("vault_refused_disk", vault.refused[1]);
+    line.u("vault_passes", vault.passes);
+    line.u("vault_pass_us", vault.pass_us);
+    line.u("staging_spare_bytes", crate::host::staging_spare_bytes());
+    line.u("staging_window_sweeps", crate::host::staging_window_now());
+    line.u("in_place_bytes", crate::inplace::placed_bytes());
     line.u("looks", budget::LOOKS[0].load(Relaxed));
     line.u("looks_noticed", budget::LOOKS[1].load(Relaxed));
     line.u("notice_registered", budget::notify::REGISTERED.load(Relaxed));
@@ -556,8 +575,16 @@ pub(crate) fn panel_lines(mode: super::Mode, modules: super::Modules) -> [String
         format!("AMRE: {}", mode.name().to_uppercase()),
         format!("MEMORY PRESSURE: {pressure}"),
         format!("BUDGET CONTROLLER: {controller}"),
-        format!("RECLAIMED: {} MB  EARLY {}", counted(T::Reclaimed) >> 20, counted(T::ReclaimedEarly) >> 20),
+        format!("RECLAIMED: {} MB  EARLY {} MB", counted(T::Reclaimed) >> 20, counted(T::ReclaimedEarly) >> 20),
+        vault_line(super::vault::numbers()),
+        format!("STAGING: {} MB  IN PLACE {} MB", crate::host::staging_spare_bytes() >> 20, crate::inplace::placed_bytes() >> 20),
     ]
+}
+
+/// The vault's line: the bytes in files now, of them out of the working set
+/// now, and how many mirrors are held in memory as in use.
+pub(crate) fn vault_line(vault: super::vault::Numbers) -> String {
+    format!("FILE: {} MB  COLD {} MB  HOT {}", vault.file >> 20, vault.cold >> 20, vault.held)
 }
 
 // ------------------------------------------------------------------ file

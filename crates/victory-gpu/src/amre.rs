@@ -21,6 +21,12 @@
 //! - `BUDGET` (default 0): limits optional texture prefetch during pressure.
 //! - DETILE, TRANSFER and CACHE are held out of runtime pending coherence work.
 //! - `PREDICT` (default 0, observational either way): [`predict`].
+//! - `VAULT` (default 0; v0.3): the file-backed store's limit and its cold
+//!   tier ([`vault`]). It acts on the CPU mirrors `VICTORY_CARD_CPU_FILE=1`
+//!   puts in files and on nothing else.
+//! - `STAGING` (default 0; v0.3): while memory is short and no burst of
+//!   loading is under way, spare send memory is kept by a shorter window
+//!   of what submissions used ([`staging_window`]).
 //!
 //! `VICTORY_AMRE_LOG_DIR=<folder outside every source tree>`: a JSONL file
 //! of numbers there, one line a second ([`telemetry`]). Without it nothing
@@ -32,6 +38,7 @@ pub(crate) mod cache;
 pub(crate) mod ledger;
 pub(crate) mod predict;
 pub(crate) mod telemetry;
+pub(crate) mod vault;
 #[cfg(test)]
 pub(crate) mod texplan;
 
@@ -73,6 +80,8 @@ pub(crate) struct Modules {
     pub(crate) detile: bool,
     pub(crate) cache: bool,
     pub(crate) predict: bool,
+    pub(crate) vault: bool,
+    pub(crate) staging: bool,
 }
 
 impl Modules {
@@ -91,6 +100,8 @@ impl Modules {
             transfer: false,
             cache: false,
             predict: mode != Mode::Off && asked("VICTORY_AMRE_PREDICT", false),
+            vault: adaptive && asked("VICTORY_AMRE_VAULT", false),
+            staging: adaptive && asked("VICTORY_AMRE_STAGING", false),
         }
     }
 }
@@ -113,6 +124,8 @@ fn settings() -> &'static Settings {
                 transfer = modules.transfer,
                 cache = modules.cache,
                 predict = modules.predict,
+                vault = modules.vault,
+                staging = modules.staging,
                 asked_mode = std::env::var("VICTORY_AMRE").unwrap_or_default().trim(),
                 asked_budget = std::env::var("VICTORY_AMRE_BUDGET").unwrap_or_default().trim(),
                 telemetry_file = std::env::var_os("VICTORY_AMRE_LOG_DIR").is_some_and(|v| !v.is_empty()),
@@ -161,6 +174,42 @@ pub(crate) fn speculation_held() -> bool {
 /// touched by them, and nothing of the budget the layer reads changes.
 pub(crate) fn trims_asked() -> bool {
     settings().modules.budget && budget::trims()
+}
+
+/// The window of sweeps (one a second) whose use spare send memory is kept
+/// by under pressure (`host/send.rs` `trim`), of `full` (the layer's own,
+/// ten by default). With the staging module on it is shorter while the
+/// PC's memory is short: half in [`budget::State::High`], three sweeps in
+/// [`budget::State::Critical`]. Never during a burst of loading or while it
+/// settles, when what the last seconds used is about to be used again, and
+/// never under three: what a frame sends is made again within frames when
+/// it goes, so a window under the busiest frames' spacing only churns.
+pub(crate) fn staging_window(full: usize) -> usize {
+    if !settings().modules.staging {
+        return full;
+    }
+    staging_window_for(full, budget::current(), budget::burst())
+}
+
+/// [`staging_window`]'s rule, pure.
+pub(crate) fn staging_window_for(full: usize, state: budget::State, burst: bool) -> usize {
+    if burst {
+        return full;
+    }
+    match state {
+        budget::State::Critical => full.min(3),
+        budget::State::High => full.min((full / 2).max(3)),
+        _ => full,
+    }
+}
+
+/// The engine's thread, each look: the vault's pass ([`vault::pass`]). It
+/// takes idle mirrors out of the working set only with the vault module on,
+/// the PC's memory short ([`budget::State::High`] and up) and no burst of
+/// loading under way; otherwise it only measures.
+pub(crate) fn vault_pass() {
+    let acts = settings().modules.vault && budget::current() >= budget::State::High && !budget::burst();
+    vault::pass(acts);
 }
 
 /// `host.rs` `sweep`: its trims gave back `bytes` of scratch and upload
@@ -284,7 +333,7 @@ pub(crate) fn panel_lines() -> Vec<String> {
 }
 
 /// How many lines [`panel_lines`] gives: the panel's box is made that much taller.
-pub(crate) const PANEL_LINES: u32 = 4;
+pub(crate) const PANEL_LINES: u32 = 6;
 
 #[cfg(test)]
 mod tests {
@@ -305,7 +354,8 @@ mod tests {
         assert_eq!(mode(), Mode::Off);
         assert!(!observing());
         let m = modules();
-        assert!(!m.budget && !m.detile && !m.transfer && !m.cache && !m.predict);
+        assert!(!m.budget && !m.detile && !m.transfer && !m.cache && !m.predict && !m.vault && !m.staging);
+        assert_eq!(staging_window(10), 10);
         assert!(!speculation_held());
         assert!(panel_lines().is_empty());
         assert!(!trims_asked() && !speculation_held() && !keeps_idle(0x1234_0000, 1 << 20));
@@ -386,9 +436,28 @@ mod tests {
     #[test]
     fn adaptive_requires_explicit_opt_in_and_cannot_activate_texture_experiments() {
         let defaults = Modules::resolve(Mode::Adaptive, none);
-        assert_eq!(defaults, Modules { budget: false, transfer: false, detile: false, cache: false, predict: false });
+        assert_eq!(defaults, Modules { budget: false, transfer: false, detile: false, cache: false, predict: false, vault: false, staging: false });
         let enabled = Modules::resolve(Mode::Adaptive, |_| Some("1".to_owned()));
-        assert_eq!(enabled, Modules { budget: true, predict: true, ..defaults });
+        assert_eq!(enabled, Modules { budget: true, predict: true, vault: true, staging: true, ..defaults });
+        let observe = Modules::resolve(Mode::Observe, |_| Some("1".to_owned()));
+        assert!(!observe.vault && !observe.staging, "only the adaptive mode acts");
         assert!(!Modules::resolve(Mode::Adaptive, |_| Some("typo".to_owned())).budget);
+    }
+
+    #[test]
+    fn the_staging_window_narrows_only_under_pressure_without_a_burst() {
+        use budget::State::*;
+        for state in [Normal, Recovery, Elevated] {
+            assert_eq!(staging_window_for(10, state, false), 10, "{state:?}");
+        }
+        assert_eq!(staging_window_for(10, High, false), 5);
+        assert_eq!(staging_window_for(10, Critical, false), 3);
+        for state in [High, Critical] {
+            assert_eq!(staging_window_for(10, state, true), 10, "a burst keeps the whole window");
+        }
+        // Never under three sweeps, never over the layer's own, and 0 (no window) stays 0.
+        assert_eq!(staging_window_for(4, High, false), 3);
+        assert_eq!(staging_window_for(2, Critical, false), 2);
+        assert_eq!(staging_window_for(0, Critical, false), 0);
     }
 }

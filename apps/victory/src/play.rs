@@ -678,6 +678,11 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     // `observe` there, or `VICTORY_AMRE_BUDGET=0`, turn it off again.
     set("VICTORY_AMRE", "adaptive");
     set("VICTORY_AMRE_BUDGET", "1");
+    // v0.3, each off again with `--set ...=0`: the file-backed store's limit
+    // and cold tier (acts on VICTORY_CARD_CPU_FILE's mirrors only), and the
+    // shorter window for spare send memory while the PC's memory is short.
+    set("VICTORY_AMRE_VAULT", "1");
+    set("VICTORY_AMRE_STAGING", "1");
     for (k, v) in menu.iter().filter(|(k, _)| !k.starts_with("VICTORY_MENU_")) {
         if k == "VICTORY_TEXTURE_ROOM_PERCENT" {
             s.remove("VICTORY_FRAMEGEN_ROOM_RESERVE");
@@ -2197,6 +2202,7 @@ VICTORY_MENU_S_RES=360
         let (s, _) = settings(&o, &[], None);
         let get = |k: &str| s.get(k).map(String::as_str);
         assert_eq!((get("VICTORY_AMRE"), get("VICTORY_AMRE_BUDGET")), (Some("adaptive"), Some("1")));
+        assert_eq!((get("VICTORY_AMRE_VAULT"), get("VICTORY_AMRE_STAGING")), (Some("1"), Some("1")));
         // The locked prototypes are asked for by nothing.
         assert!(!s.keys().any(|k| matches!(k.as_str(), "VICTORY_AMRE_DETILE" | "VICTORY_AMRE_TRANSFER" | "VICTORY_AMRE_CACHE")));
         // F1: AMRE MEMORY ENGINE, OFF.

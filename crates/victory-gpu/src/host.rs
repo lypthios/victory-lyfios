@@ -7465,6 +7465,17 @@ fn recycled(
     Some((buffer, data))
 }
 mod send;
+
+/// For AMRE's lines: the bytes of spare staging held now (send memory kept
+/// for the next submissions and the textures' staging buffers).
+pub(crate) fn staging_spare_bytes() -> u64 {
+    send::spare_now()[0] + crate::texture::live_staging_bytes()
+}
+
+/// The window, in sweeps, the last trim of spare send memory kept by.
+pub(crate) fn staging_window_now() -> u64 {
+    send::spare_now()[1]
+}
 pub(crate) use send::{goes_as_words, own as own_sends, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
