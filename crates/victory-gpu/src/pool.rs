@@ -122,7 +122,9 @@ fn spare_scale_for(local_vram_budget: Option<u64>) -> bool {
 /// (4737), and no session here has measured them beside AMRE's own trimming.
 /// `VICTORY_BUFFER_BLOCK_MB` and `VICTORY_SPARE_SCALE` act without it.
 fn small_host() -> bool {
-    crate::asked_for!("VICTORY_POOL_SMALL_HOST")
+    // (AMRE's pools module asks for both too, and sizes the blocks itself:
+    // `crate::amre::pool_block`.)
+    crate::asked_for!("VICTORY_POOL_SMALL_HOST") || crate::amre::modules().pools
 }
 
 fn spare_scale_with(env: Option<&std::ffi::OsStr>, local_vram_budget: Option<u64>) -> bool {
@@ -142,13 +144,19 @@ fn buffer_block_for(limited_ram: bool, override_mb: Option<u64>) -> u64 {
 }
 
 fn buffer_block_bytes() -> u64 {
-    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *BYTES.get_or_init(|| {
+    // The size asked for by name, and the layer's own.
+    static BYTES: std::sync::OnceLock<(Option<u64>, u64)> = std::sync::OnceLock::new();
+    let &(asked, own) = BYTES.get_or_init(|| {
         let override_mb = std::env::var("VICTORY_BUFFER_BLOCK_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok());
-        buffer_block_for(small_host() && crate::residency::limited_host_ram(), override_mb)
-    })
+        let limited = small_host() && crate::residency::limited_host_ram();
+        (override_mb.map(|mb| buffer_block_for(limited, Some(mb))), buffer_block_for(limited, None))
+    });
+    // A size asked for by name stands; then AMRE's, which follows how short
+    // the PC's memory is now (a pool holds blocks of several sizes: each is
+    // added with its own).
+    asked.or_else(|| crate::amre::pool_block(crate::residency::limited_host_ram())).unwrap_or(own)
 }
 
 fn texture_spares(memory: Option<[u64; 4]>, limit: usize, ripe_ahead: Option<usize>) -> usize {
@@ -2538,4 +2546,84 @@ mod tests {
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
     }
+    /// What a block size costs a pool of CPU buffers: blocks made, the most
+    /// memory held, and what stays held (and how much of it is no buffer's)
+    /// once a burst of loading is over and most buffers are given back.
+    /// Sizes as the pool sees them (64 KiB to [`BUFFER_MOST`]), from a fixed
+    /// sequence; no card is asked for anything.
+    fn burst_then_rest(block: u64, kept_spare: usize) -> [u64; 5] {
+        let mut pool: Pool<u32> = Pool::new(SPARE_KEPT);
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (mut made, mut peak, mut now) = (0u64, 0u64, 0u64);
+        let mut live: Vec<Piece> = Vec::new();
+        // The burst: 4000 buffers, most small, one in six given back at once.
+        for n in 0..4000u32 {
+            let r = next();
+            // 64 KiB to 4 MiB, each doubling as likely as the last.
+            let len = ((64u64 << 10) << (r % 7)).min(BUFFER_MOST) + (r >> 40) % (64 << 10);
+            let len = len.next_multiple_of(64 << 10).min(BUFFER_MOST);
+            let (piece, _, _) = pool
+                .take_sized(len, 64 << 10, now, Ripe::ALL, || {
+                    made += 1;
+                    Some((n, block))
+                })
+                .expect("a block is made when none has room");
+            if r % 6 == 0 {
+                pool.give(piece, now);
+            } else {
+                live.push(piece);
+            }
+            now += 2;
+            pool.reclaim(now, kept_spare, false);
+            peak = peak.max(pool.blocks() as u64 * block);
+        }
+        // The rest: nine in ten of what is left is given back, in the order
+        // the sequence says, and the pool lets its empty blocks go.
+        let mut kept = Vec::new();
+        for piece in live {
+            if next() % 10 == 0 {
+                kept.push(piece);
+            } else {
+                pool.give(piece, now);
+            }
+        }
+        now += 2 * REST;
+        pool.reclaim(now, kept_spare, true);
+        let held = pool.blocks() as u64 * block;
+        let used: u64 = kept.iter().map(|p| p.len).sum();
+        [made, peak >> 20, held >> 20, used >> 20, (held - used) >> 20]
+    }
+
+    /// `cargo test --release -p victory-gpu --lib block_sizes_compared -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn block_sizes_compared_for_cpu_buffers() {
+        for mib in [8u64, 16, 32, 64] {
+            let began = std::time::Instant::now();
+            let [made, peak, held, used, idle] = burst_then_rest(mib << 20, SPARE);
+            println!(
+                "{mib:>2} MiB blocks: {made:>4} made, peak {peak:>5} MB, after the burst {held:>5} MB held for {used} MB in use ({idle} MB idle), {:.1} ms",
+                began.elapsed().as_secs_f64() * 1e3
+            );
+        }
+    }
+
+    /// Smaller blocks leave less held for the same buffers once a burst is
+    /// over, and cost more blocks made: what the choice by state weighs.
+    #[test]
+    fn smaller_blocks_hold_less_after_a_burst_and_are_made_more_often() {
+        let small = burst_then_rest(8 << 20, SPARE);
+        let big = burst_then_rest(64 << 20, SPARE);
+        assert!(small[2] < big[2], "{small:?} {big:?}");
+        assert!(small[0] > big[0], "{small:?} {big:?}");
+        // The same buffers are in use either way.
+        assert_eq!(small[3], big[3]);
+    }
+
 }

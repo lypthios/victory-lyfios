@@ -83,6 +83,7 @@ pub(crate) struct Modules {
     pub(crate) predict: bool,
     pub(crate) vault: bool,
     pub(crate) staging: bool,
+    pub(crate) pools: bool,
 }
 
 impl Modules {
@@ -103,6 +104,7 @@ impl Modules {
             predict: mode != Mode::Off && asked("VICTORY_AMRE_PREDICT", false),
             vault: adaptive && asked("VICTORY_AMRE_VAULT", false),
             staging: adaptive && asked("VICTORY_AMRE_STAGING", false),
+            pools: adaptive && asked("VICTORY_AMRE_POOLS", false),
         }
     }
 }
@@ -127,6 +129,7 @@ fn settings() -> &'static Settings {
                 predict = modules.predict,
                 vault = modules.vault,
                 staging = modules.staging,
+                pools = modules.pools,
                 asked_mode = std::env::var("VICTORY_AMRE").unwrap_or_default().trim(),
                 asked_budget = std::env::var("VICTORY_AMRE_BUDGET").unwrap_or_default().trim(),
                 telemetry_file = std::env::var_os("VICTORY_AMRE_LOG_DIR").is_some_and(|v| !v.is_empty()),
@@ -201,6 +204,34 @@ pub(crate) fn staging_window_for(full: usize, state: budget::State, burst: bool)
         budget::State::Critical => full.min(3),
         budget::State::High => full.min((full / 2).max(3)),
         _ => full,
+    }
+}
+
+/// The size of a block the pools of CPU buffers (`pool.rs`: uploads and
+/// shared memory, pieces of 4 MiB at most) make next, with the pools module
+/// on (`VICTORY_AMRE_POOLS`); `None` with it off, when the layer's own size
+/// stands. `limited`: a PC of 32 GiB of RAM or less.
+pub(crate) fn pool_block(limited: bool) -> Option<u64> {
+    settings().modules.pools.then(|| pool_block_for(budget::current(), limited))
+}
+
+/// [`pool_block`]'s rule, pure. A block stays whole while one buffer in it
+/// is alive, so after a burst of loading a pool holds far more than its
+/// buffers: measured on a fixed sequence of 4000 buffers of which a tenth
+/// outlive the burst (`pool.rs`, `block_sizes_compared_for_cpu_buffers`),
+/// 4224 MB held for 440 MB in use with 64 MiB blocks, 3840 with 32, 2976
+/// with 16, 2000 with 8, for 66, 132, 264 and 529 blocks made. Smaller
+/// blocks cost that many more allocations, each a call into the driver, so
+/// the size follows what memory is worth at the time: 8 MiB while the PC's
+/// memory is short, 16 MiB otherwise on a PC of 32 GiB or less (what
+/// upstream's pull request 4737 chose for such PCs), 32 MiB on a larger
+/// one. Blocks already made keep their size; only the next one differs.
+pub(crate) fn pool_block_for(state: budget::State, limited: bool) -> u64 {
+    const MIB: u64 = 1 << 20;
+    match state {
+        budget::State::Elevated | budget::State::High | budget::State::Critical => 8 * MIB,
+        _ if limited => 16 * MIB,
+        _ => 32 * MIB,
     }
 }
 
@@ -355,7 +386,7 @@ mod tests {
         assert_eq!(mode(), Mode::Off);
         assert!(!observing());
         let m = modules();
-        assert!(!m.budget && !m.detile && !m.transfer && !m.cache && !m.predict && !m.vault && !m.staging);
+        assert!(!m.budget && !m.detile && !m.transfer && !m.cache && !m.predict && !m.vault && !m.staging && !m.pools);
         assert_eq!(staging_window(10), 10);
         assert!(!speculation_held());
         assert!(panel_lines().is_empty());
@@ -437,11 +468,11 @@ mod tests {
     #[test]
     fn adaptive_requires_explicit_opt_in_and_cannot_activate_texture_experiments() {
         let defaults = Modules::resolve(Mode::Adaptive, none);
-        assert_eq!(defaults, Modules { budget: false, transfer: false, detile: false, cache: false, predict: false, vault: false, staging: false });
+        assert_eq!(defaults, Modules { budget: false, transfer: false, detile: false, cache: false, predict: false, vault: false, staging: false, pools: false });
         let enabled = Modules::resolve(Mode::Adaptive, |_| Some("1".to_owned()));
-        assert_eq!(enabled, Modules { budget: true, predict: true, vault: true, staging: true, ..defaults });
+        assert_eq!(enabled, Modules { budget: true, predict: true, vault: true, staging: true, pools: true, ..defaults });
         let observe = Modules::resolve(Mode::Observe, |_| Some("1".to_owned()));
-        assert!(!observe.vault && !observe.staging, "only the adaptive mode acts");
+        assert!(!observe.vault && !observe.staging && !observe.pools, "only the adaptive mode acts");
         assert!(!Modules::resolve(Mode::Adaptive, |_| Some("typo".to_owned())).budget);
     }
 
@@ -461,4 +492,23 @@ mod tests {
         assert_eq!(staging_window_for(2, Critical, false), 2);
         assert_eq!(staging_window_for(0, Critical, false), 0);
     }
+    /// The pools' blocks are smaller while memory is short, and never under
+    /// twice the largest piece a pool of CPU buffers takes (4 MiB).
+    #[test]
+    fn pool_blocks_follow_the_state_and_the_pc() {
+        use budget::State::*;
+        const MIB: u64 = 1 << 20;
+        assert_eq!(pool_block_for(Normal, true), 16 * MIB);
+        assert_eq!(pool_block_for(Recovery, true), 16 * MIB);
+        assert_eq!(pool_block_for(Normal, false), 32 * MIB);
+        for state in [Elevated, High, Critical] {
+            assert_eq!(pool_block_for(state, true), 8 * MIB);
+            assert_eq!(pool_block_for(state, false), 8 * MIB);
+        }
+        // With the module off (the tests' state) the layer's size stands.
+        if std::env::var_os("VICTORY_AMRE").is_none() {
+            assert_eq!(pool_block(true), None);
+        }
+    }
+
 }
