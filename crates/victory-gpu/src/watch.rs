@@ -2604,6 +2604,7 @@ fn placeholders_freed(at: usize, len: usize) {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
+    HANDOVERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     refusals_given(at, len);
     if len == 0 || !known_holes() {
         return;
@@ -4061,6 +4062,59 @@ thread_local! {
     static CHANGING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
 }
 
+/// How often we were told that title memory shows other bytes somewhere
+/// with no write of the title's to say so: memory given to it
+/// ([`title_memory_allocated`]), memory it is about to give back or decommit
+/// ([`title_memory_freed`]: the next memory at the address is zeros, or
+/// another allocation's), and every mapping the runtime changed
+/// ([`title_memory_changed`]). Nothing here goes by it; it is counted for
+/// who keeps bytes read from title memory and goes by written pages alone
+/// (`crate::amre::texplan`: a page given back and given again was not
+/// *written*). One number for all of title memory: who asks cannot tell
+/// where, and takes any change as one of its own range.
+static HANDOVERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`HANDOVERS`]: to be asked before the bytes are read, and again after.
+pub(crate) fn handovers() -> u64 {
+    HANDOVERS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// How many of the title's calls that give it memory or take some back
+/// are under way ([`title_memory_handing_over`]).
+static HANDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`HANDING`]. While it is not 0 the memory at some address is neither
+/// what it was nor what it will be, and [`handovers`] does not say so yet
+/// or any more: we are told of a free *before* the memory goes
+/// ([`title_memory_freed`]) and of an allocation some time *after* it is
+/// there ([`title_memory_allocated`]), so one who asked between the word
+/// and the deed would take the count for settled.
+pub(crate) fn handing() -> u64 {
+    HANDING.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// The runtime is in a call of the title's that gives it memory or takes
+/// some back (commits, decommits, frees): held from before the kernel is
+/// asked until it has answered and we have been told
+/// ([`title_memory_allocated`], [`title_memory_freed`]). Takes no lock and
+/// waits for nothing: two counters, for [`handing`] and [`handovers`].
+pub struct HandingOver(());
+
+/// See [`HandingOver`].
+pub fn title_memory_handing_over() -> HandingOver {
+    HANDING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    HandingOver(())
+}
+
+impl Drop for HandingOver {
+    fn drop(&mut self) {
+        // Counted before it is no longer under way: who saw neither saw
+        // nothing of the call.
+        HANDOVERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        HANDING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// For [`again_after_change`]: to be asked before what may fail.
 pub(crate) fn changes() -> u64 {
     CHANGES.load(std::sync::atomic::Ordering::SeqCst)
@@ -4322,6 +4376,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    HANDOVERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let ro_len = if len != 0 {
         len
     } else if crate::shadow::has_gpu_readonly_from(at) {
@@ -4397,6 +4452,7 @@ fn allocation_end(at: usize, inside: usize) -> usize {
 /// Tells what keeps track of what title memory shows; the guards, with no
 /// block of the range known unmapped.
 fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGuard<'static, Guards> {
+    HANDOVERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     // A placed texture there arrives, goes or changes with no descriptor
     // written.
     crate::descriptor::host::remapped(at, len);
@@ -6499,6 +6555,16 @@ mod tests {
     /// told as written keeps its guard notes too.
     #[test]
     fn a_late_fault_leaves_the_guard_taken_since() {
+        // (It was the one test with views of its own that did not hold
+        // this, and failed once in a loaded run at its first `!writable`.
+        // `nothing_is_guarded_between_our_forgetting_it_and_its_unmapping`
+        // unmaps its view with the change still held: the address is free
+        // and its block still one a change is at, which no asking guards
+        // (`Guards::left_alone`). A view this test mapped just then got
+        // that address, was told as written and left writable. Tried by
+        // hand: mapped at such an address inside that window, `guard` gave
+        // the block and `writable` was true.)
+        let _one = crate::watch::one_view_test();
         let (section, one, two) = two_views(BLOCK);
         let block = |view: usize| view / BLOCK;
         assert_eq!(guard(one, one + BLOCK), Some(vec![block(one)]));

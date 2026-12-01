@@ -413,6 +413,9 @@ pub extern "system" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
+    // Until the GPU side has been told of what is given here: memory that
+    // is there before it knows (`victory_gpu::title_memory_handing_over`).
+    let _handing = victory_gpu::title_memory_handing_over();
     // Asked of addresses a lazy view shows: as if the view were mapped.
     if !base.is_null() {
         materialize_for(base as usize, size, Touch::TitleCall);
@@ -852,7 +855,10 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     // console's; nothing seen builds ray-tracing structures in this memory
     // (the title uses its GPU heap). Sub-allocate from a
     // reservation below 2^40 if one does.
-    let reservation = if layout.size() >= MIB && watch_large() {
+    let watched = layout.size() >= MIB && watch_large();
+    // (Not for the heap's blocks, which nothing write-watches.)
+    let _handing = watched.then(victory_gpu::title_memory_handing_over);
+    let reservation = if watched {
         watched_reservation(layout)
     } else {
         std::ptr::null_mut()
@@ -901,6 +907,8 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, _attributes: u64) {
         if header.reservation.is_null() {
             dealloc(user.sub(header.layout.align()), header.layout);
         } else {
+            // Told before the memory goes: under way until it is gone.
+            let _handing = victory_gpu::title_memory_handing_over();
             victory_gpu::title_memory_freed(header.reservation as usize, header.layout.size());
             VirtualFree(header.reservation, 0, MEM_RELEASE);
         }
@@ -4036,6 +4044,9 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 /// first: the address may be other memory's the moment it is free.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
+    // The GPU side is told before the memory goes: under way until it is
+    // gone (`victory_gpu::title_memory_handing_over`).
+    let _handing = victory_gpu::title_memory_handing_over();
     // A lazy view there is a view to the title (whose calls on it then fail
     // as they did), not the placeholder the host has.
     materialize_for(address as usize, size, Touch::TitleCall);

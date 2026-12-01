@@ -97,6 +97,11 @@ pub(crate) struct Staging {
     /// (`title_memory_reading`) instead of taking `no_wait()` /
     /// `refresh_unlocked()` or the 30-frame partial-read throttle.
     exact: std::sync::atomic::AtomicBool,
+    /// How often the staging buffer was detiled whole by any way but AMRE's
+    /// pass ([`Staging::amre_partial`]), which keeps parts of the buffer
+    /// only while this stands still: another way's detile may have given
+    /// up half-way, or filled it from pages that were not all there.
+    detiles: std::sync::atomic::AtomicU64,
     /// Detiled on the card (`crate::gpudetile`, `VICTORY_GPU_DETILE`):
     /// `buffer` then holds the title's bytes as they lie in its memory
     /// (and the levels' mask and the pattern tables after them), and this
@@ -184,6 +189,11 @@ struct Last {
     /// 48 KiB sampled fingerprint of the bytes that produced `hash` (`0` when unset).
     quick_fp: u64,
     asked: u64,
+    /// AMRE's partial detile (`crate::amre::texplan::pass`): what the
+    /// staging buffer is known to hold part by part, if anything, and the
+    /// texture's plan once it was asked for (`None`: not covered).
+    amre: Option<crate::amre::texplan::Held>,
+    amre_plan: Option<Option<crate::amre::texplan::Plan>>,
     /// The frame a partly mapped texture was last read in.
     partial: Option<u64>,
     /// Until this frame a guarded texture is hashed at every check: its
@@ -2316,6 +2326,16 @@ impl Staging {
         if alone && !exact && last.hash.is_some() {
             return 0;
         }
+        // AMRE's partial detile (locked: `None` at its first line, see
+        // `crate::amre::Modules::resolve`). Where it answers, it has asked
+        // the journal itself, once, and done all there is to do on that
+        // asking, by parts or whole: the asking below is not made as well.
+        if !alone
+            && !exact
+            && let Some(read) = self.amre_partial(last)
+        {
+            return read;
+        }
         if !alone && let Some((now, changed)) = waited(1, || crate::watch::writes_since(start, start + size, false, last.asked)) {
             if !exact && last.asked != 0 && !changed {
                 return 0;
@@ -2647,8 +2667,96 @@ impl Staging {
         true
     }
 
+    /// AMRE's refresh of a texture in write-watched memory: only the parts
+    /// of the staging buffer that written pages reach are detiled (and,
+    /// with the transfer module, only their stretches read), wherever
+    /// `crate::amre::texplan::pass` can tell that the others hold what a
+    /// whole detile would put there again; everywhere else it detiles the
+    /// whole texture itself. `None`: not asked for, not covered (the
+    /// card's detile, levels on demand, a layout without a plan), or not
+    /// write-watched memory; nothing was done then, and the caller goes on
+    /// as it always did. Else the bytes of title memory read.
+    ///
+    /// The first attempt (fork 394fb9ce, taken out again by 5b017b2d) was
+    /// refused by a review, rightly. It was called after `refresh_timed`
+    /// had asked the journal (`writes_since`), asked a second time
+    /// (`writes`) for the pages, and chose the parts by the second answer:
+    /// two askings that need not be the same one (the first may be the
+    /// submission's asking ahead, the second the kernel's, a write
+    /// between them told under either number), and when the second found
+    /// nothing or everything it handed back to the whole way, which then
+    /// set `asked` to the *first* asking's number. The runtime's changes of
+    /// a mapping were looked at once, after the first asking and before
+    /// the read: one that came while the parts were read was not seen in
+    /// that pass, and was looked for in the next only if a page was
+    /// written by then. Memory the title gave back and got again, and a
+    /// detile by another way (hashed, or one that gave up at a refused
+    /// subresource) between two partial ones, were not looked at at all.
+    ///
+    /// Now there is one asking in a pass, made here, and everything that
+    /// follows is done on it; `asked` moves only when the pass is done and
+    /// nothing moved under it. `pass` says why that is enough.
+    ///
+    /// Called under `last`'s lock, never for a bake (`exact`), and only for
+    /// textures the host did not write (`upload_from`).
+    fn amre_partial(&self, last: &mut Last) -> Option<usize> {
+        use crate::amre::telemetry::{T, add};
+        use crate::amre::texplan::{Pass, Plan, pass};
+        let modules = crate::amre::modules();
+        if !modules.detile {
+            return None;
+        }
+        // The card's own detile takes the bytes whole, and levels on demand
+        // judge anew at every detile which levels are the title's.
+        if self.gpu.is_some() || self.on_demand {
+            return None;
+        }
+        let Last { asked, amre, amre_plan, .. } = last;
+        let plan = amre_plan.get_or_insert_with(|| {
+            let plan = Plan::new(&self.layout, self.read as u64, self.mips, self.first, self.footprints.len());
+            if !matches!(plan, Ok(_) | Err(crate::amre::texplan::Fallback::Single)) {
+                add(T::PlanFallback, 1);
+            }
+            plan.ok()
+        });
+        let plan = plan.as_ref()?;
+        let (passed, took) = with_read(self.read, |read| {
+            let mut source = Title { staging: self, read, stretches: modules.transfer, took: 0 };
+            let passed = pass(plan, self.memory as usize, crate::watch::PAGE, asked, amre, &mut source);
+            (passed, source.took)
+        });
+        match passed? {
+            Pass::Unchanged => {}
+            Pass::Partial { done, kept, left, .. } => {
+                add(T::DetilePartial, 1);
+                add(T::DetilePartsDone, done as u64);
+                add(T::DetilePartsKept, kept as u64);
+                add(T::DetileBytesKept, left);
+                add(T::ReadBytesKept, (self.read as u64).saturating_sub(took as u64));
+            }
+            Pass::Whole(why) => {
+                if why != crate::amre::texplan::Why::Reach {
+                    add(T::PlanFallback, 1);
+                }
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::TexWatched, took as u64);
+        Some(took)
+    }
+
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
+        self.detiles.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let size = (self.layout.size as usize).min(tiled.len());
+        self.detile_parts(tiled, None, size);
+    }
+
+    /// Detiles `tiled` into the staging buffer: every part, or with `only`
+    /// the parts it marks ([`Staging::amre_partial`]; the others keep
+    /// their bytes). `counted`: the bytes of title memory this is counted
+    /// as in [`DETILED`]. Whether every part asked for was detiled.
+    fn detile_parts(&self, tiled: &[u8], only: Option<&[bool]>, counted: usize) -> bool {
         crate::amre::texture_written(self.serial);
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         // Levels on demand: which levels are the title's is judged here,
@@ -2677,7 +2785,7 @@ impl Staging {
         let started = std::time::Instant::now();
         let size = (self.layout.size as usize).min(tiled.len());
         if let Some(mode) = BY_MODE.get(self.layout.desc.swizzle.0 as usize) {
-            mode.fetch_add(size as u64, Relaxed);
+            mode.fetch_add(counted as u64, Relaxed);
         }
         if let Some(gpu) = &self.gpu {
             // The card's way: the bytes as they are, and which levels are
@@ -2691,15 +2799,21 @@ impl Staging {
             }
             crate::gpudetile::STATS[2].fetch_add(size as u64, Relaxed);
             crate::gpudetile::STATS[3].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
-            return;
+            return true;
         }
-        DETILED[1].fetch_add(size as u64, Relaxed);
+        DETILED[1].fetch_add(counted as u64, Relaxed);
         DETILED[2].fetch_add(1, Relaxed);
-        if crate::amre::observing() {
+        // (A partial one is counted by its caller, with what it left out.)
+        if only.is_none() && crate::amre::observing() {
             crate::amre::telemetry::add(crate::amre::telemetry::T::DetileFull, 1);
         }
         let _timed = DetileTimed(started);
         for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
+            // (A part the marks do not name is detiled: never left out by a
+            // list that is too short.)
+            if only.is_some_and(|only| !only.get(i).copied().unwrap_or(true)) {
+                continue;
+            }
             let (mip, slice) = self.part(i);
             let f = footprint.Footprint;
             let pitch = f.RowPitch as usize;
@@ -2722,9 +2836,70 @@ impl Staging {
                     .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
             {
                 tracing::warn!(?e, mip, slice, "texture not detiled");
-                return;
+                return false;
             }
         }
+        true
+    }
+}
+
+/// A texture's memory and staging buffer for AMRE's pass
+/// ([`Staging::amre_partial`]), under `last`'s lock.
+struct Title<'a> {
+    staging: &'a Staging,
+    /// This thread's read buffer, the texture's `read` bytes of it: what
+    /// lies outside the stretches read is whatever the last texture left,
+    /// and a part's detile reads its own stretch only
+    /// (`crate::amre::texplan`).
+    read: &'a mut [u8],
+    /// Whether only the written parts' stretches are read (AMRE's transfer
+    /// module) or the texture whole.
+    stretches: bool,
+    /// The bytes of title memory read.
+    took: usize,
+}
+
+impl crate::amre::texplan::Source for Title<'_> {
+    fn stamp(&self) -> crate::amre::texplan::Stamp {
+        [
+            crate::watch::changes(),
+            crate::watch::handovers(),
+            self.staging.detiles.load(std::sync::atomic::Ordering::Relaxed),
+            crate::watch::handing(),
+        ]
+    }
+
+    fn ask(&mut self) -> Option<(u64, Vec<(usize, u64)>)> {
+        let start = self.staging.memory as usize;
+        waited(1, || crate::watch::writes(start, start + self.staging.read, false))
+    }
+
+    fn read(&mut self, stretches: Option<&[(usize, usize)]>) {
+        // Through the copy, which stands unmapped pages, as the whole way reads.
+        match stretches {
+            Some(stretches) if self.stretches => {
+                for &(from, to) in stretches {
+                    let (from, to) = (from.min(self.read.len()), to.min(self.read.len()));
+                    if from >= to {
+                        continue;
+                    }
+                    // SAFETY: `from..to` lies in the read buffer, which is
+                    // as long as the texture's memory that is read.
+                    let (into, out_of) = unsafe { (self.read.as_mut_ptr().add(from), self.staging.memory.add(from)) };
+                    crate::host::copy_mapped(into, out_of, to - from, false);
+                    self.took += to - from;
+                }
+            }
+            _ => {
+                crate::host::copy_mapped(self.read.as_mut_ptr(), self.staging.memory, self.read.len(), false);
+                self.took += self.read.len();
+            }
+        }
+    }
+
+    fn detile(&mut self, only: Option<&[bool]>) -> bool {
+        let size = (self.staging.layout.size as usize).min(self.read.len());
+        self.staging.detile_parts(self.read, only, if only.is_some() { self.took.min(size) } else { size })
     }
 }
 
@@ -3380,6 +3555,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
         waiting: std::sync::atomic::AtomicU64::new(0),
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
+        detiles: std::sync::atomic::AtomicU64::new(0),
         gpu,
     });
     map.insert(resource as usize, s.clone());
