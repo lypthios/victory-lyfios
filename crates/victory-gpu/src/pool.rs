@@ -25,10 +25,23 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
-/// Bytes of a block; pieces of more than half of one are not pooled (with
-/// blocks made ahead, [`ahead`]: of more than one).
+/// Bytes of a default block; pieces of more than half of one are not pooled
+/// (with blocks made ahead, [`ahead`]: of more than one).
 const BLOCK: u64 = 64 << 20;
+/// Local DXGI VRAM budget at or below which idle spare scaling
+/// (`VICTORY_SPARE_SCALE`) turns on by default: covers 6–8 GiB GPUs (whose
+/// DXGI budget is ~5–7.5 GiB) while leaving 12 GiB+ GPUs untouched.
+const SMALL_VRAM_BUDGET: u64 = 9 << 30;
+/// Upload/shared CPU-visible buffer pool block size on `<= 32 GiB` hosts
+/// ([`crate::residency::limited_host_ram`]): fits 4x [`BUFFER_MOST`] while
+/// cutting pinned L0 shared-memory waste from sparse blocks by 4x.
+const LIMITED_RAM_BUFFER_BLOCK: u64 = 16 << 20;
 const GROWTH_BACKOFF_MS: u64 = 500;
+/// Peak non-zero local VRAM budget observed from DXGI (`room`), so transient
+/// 1 Hz budget dips across [`SMALL_VRAM_BUDGET`] do not oscillate idle-spare
+/// policy mid-run while a transiently low first reading on a 10–12+ GiB card
+/// still recovers once DXGI reports its normal budget.
+static VRAM_BUDGET: AtomicU64 = AtomicU64::new(0);
 /// Blocks with nothing in them that are kept.
 const SPARE: usize = 2;
 /// The same while the card has room ([`room`]): 4 GiB of them.
@@ -48,10 +61,11 @@ static BUFFER_SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 /// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
+    let latched_budget = latch_vram_budget(memory.map_or(0, |[budget, ..]| budget));
     let pressure = crate::residency::pressured();
     let host_low = crate::residency::host_room_low();
     let limit = if host_low { SPARE } else { spares(memory, crate::host::keep_freed() && !pressure) };
-    let texture_limit = texture_spares(memory, limit, spare_scale().then(ahead));
+    let texture_limit = texture_spares(memory, limit, spare_scale_for(latched_budget).then(ahead));
     SPARES.store(texture_limit, Ordering::Relaxed);
     let critical = crate::residency::critical_commit();
     let (staging_limit, buffers_limit) = host_spares(limit, pressure, host_low, critical);
@@ -81,10 +95,60 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     }
 }
 
-/// Caps empty texture blocks by the DXGI budget only with VICTORY_SPARE_SCALE=1.
-fn spare_scale() -> bool {
-    static SCALE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SCALE.get_or_init(|| std::env::var_os("VICTORY_SPARE_SCALE").is_some_and(|v| v == "1"))
+/// Latches the peak non-zero local VRAM budget seen from DXGI into `slot`.
+fn latch_budget_into(slot: &AtomicU64, budget: u64) -> Option<u64> {
+    let peak = slot.fetch_max(budget, Ordering::Relaxed).max(budget);
+    (peak > 0).then_some(peak)
+}
+
+fn latch_vram_budget(budget: u64) -> Option<u64> {
+    latch_budget_into(&VRAM_BUDGET, budget)
+}
+
+/// Caps empty texture blocks by the DXGI budget: on by default on cards whose
+/// latched local VRAM budget is at or below [`SMALL_VRAM_BUDGET`] (so 8 GiB
+/// cards do not hoard up to 4 GiB of idle blocks below 85 % use), opt-in on
+/// larger cards (`VICTORY_SPARE_SCALE=1`), and opt-out anywhere with `=0`.
+fn spare_scale_for(local_vram_budget: Option<u64>) -> bool {
+    static ENV: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
+    let env = ENV.get_or_init(|| std::env::var_os("VICTORY_SPARE_SCALE"));
+    spare_scale_with(env.as_deref(), local_vram_budget.filter(|_| small_host()))
+}
+
+/// `VICTORY_POOL_SMALL_HOST=1`: the two sizings below that follow the PC by
+/// themselves (16 MiB buffer blocks with 32 GiB of RAM or less, empty texture
+/// blocks capped by a video budget of 9 GiB or less). Off unless asked for
+/// in this fork: they came from a pull request upstream had not merged
+/// (4737), and no session here has measured them beside AMRE's own trimming.
+/// `VICTORY_BUFFER_BLOCK_MB` and `VICTORY_SPARE_SCALE` act without it.
+fn small_host() -> bool {
+    crate::asked_for!("VICTORY_POOL_SMALL_HOST")
+}
+
+fn spare_scale_with(env: Option<&std::ffi::OsStr>, local_vram_budget: Option<u64>) -> bool {
+    match env {
+        Some(v) if v == "1" => true,
+        Some(v) if !v.is_empty() => false,
+        _ => local_vram_budget.is_some_and(|budget| budget > 0 && budget <= SMALL_VRAM_BUDGET),
+    }
+}
+
+fn buffer_block_for(limited_ram: bool, override_mb: Option<u64>) -> u64 {
+    if let Some(mb) = override_mb {
+        // At least 8 MiB so `block / 2 >= BUFFER_MOST` (4 MiB) always holds.
+        return mb.clamp(8, 64) << 20;
+    }
+    if limited_ram { LIMITED_RAM_BUFFER_BLOCK } else { BLOCK }
+}
+
+fn buffer_block_bytes() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let override_mb = std::env::var("VICTORY_BUFFER_BLOCK_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        buffer_block_for(small_host() && crate::residency::limited_host_ram(), override_mb)
+    })
 }
 
 fn texture_spares(memory: Option<[u64; 4]>, limit: usize, ripe_ahead: Option<usize>) -> usize {
@@ -430,6 +494,9 @@ impl<B: Clone> Pool<B> {
 
     /// Adds a block just made and cuts the piece from it.
     fn add_and_cut(&mut self, memory: B, size: u64, made: u64, len: u64, align: u64) -> Option<(usize, u64)> {
+        if len == 0 || align == 0 || len > size {
+            return None;
+        }
         let i = self.add(memory, size, made);
         let start = self.blocks[i].as_mut()?.free.take(len, align)?;
         self.free_bytes -= len;
@@ -652,7 +719,18 @@ fn take_from<B: Clone + 'static>(
     ripe: impl Fn() -> Ripe,
     mut make: impl FnMut() -> Option<B>,
 ) -> Option<(Piece, B, bool)> {
-    take_from_with_growth(pool, len, align, ripe, || BlockGrowth::Attempted(make().map(|memory| (memory, BLOCK))))
+    take_from_sized(pool, len, align, BLOCK, ripe, || make().map(|memory| (memory, BLOCK)))
+}
+
+fn take_from_sized<B: Clone + 'static>(
+    pool: &'static Mutex<Pool<B>>,
+    len: u64,
+    align: u64,
+    block_size: u64,
+    ripe: impl Fn() -> Ripe,
+    mut make: impl FnMut() -> Option<(B, u64)>,
+) -> Option<(Piece, B, bool)> {
+    take_from_with_limit(pool, len, align, block_size, ripe, || BlockGrowth::Attempted(make()))
 }
 
 fn take_from_with_growth<B: Clone + 'static>(
@@ -660,9 +738,24 @@ fn take_from_with_growth<B: Clone + 'static>(
     len: u64,
     align: u64,
     ripe: impl Fn() -> Ripe,
+    make: impl FnMut() -> BlockGrowth<B>,
+) -> Option<(Piece, B, bool)> {
+    take_from_with_limit(pool, len, align, BLOCK, ripe, make)
+}
+
+fn take_from_with_limit<B: Clone + 'static>(
+    pool: &'static Mutex<Pool<B>>,
+    len: u64,
+    align: u64,
+    block_size: u64,
+    ripe: impl Fn() -> Ripe,
     mut make: impl FnMut() -> BlockGrowth<B>,
 ) -> Option<(Piece, B, bool)> {
     let first = ripe();
+    let max_piece = if first.ahead > 0 { block_size } else { block_size / 2 };
+    if len == 0 || align == 0 || len > max_piece {
+        return None;
+    }
     let mut p = lock(pool);
     let (i, start) = match p.cut(len, align, now(), first)? {
         Some(found) => found,
@@ -1327,7 +1420,7 @@ pub(crate) unsafe fn texture(
 /// threads that translate and submit the title's lists; the card's own
 /// buffers were 44 to 51 (about 30 ms). Cut from a block, a buffer is one
 /// placement and one mapping; the block's residency is waited for once per
-/// 64 MiB.
+/// block.
 ///
 /// A piece used before is zeroed by the CPU before it is handed out: a
 /// committed buffer starts as zeros, and callers count on that (the host
@@ -1389,7 +1482,8 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
         CpuBuffer::Upload => &UPLOADS,
         CpuBuffer::Shared => &SHARED,
     };
-    let (piece, heap, again) = take_from(pool, len, ALIGN, || Ripe::ALL, || {
+    let block_size = buffer_block_bytes();
+    let (piece, heap, again) = take_from_sized(pool, len, ALIGN, block_size, || Ripe::ALL, || {
         let properties = match kind {
             CpuBuffer::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
             CpuBuffer::Shared => D3D12_HEAP_PROPERTIES {
@@ -1400,7 +1494,7 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
             },
         };
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: BLOCK,
+            SizeInBytes: block_size,
             Properties: properties,
             Alignment: 0,
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::host::buffer_not_resident(),
@@ -1421,7 +1515,7 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
             tracing::warn!(error = %e, ?kind, "a block of buffers is not resident");
             return None;
         }
-        Some(heap)
+        Some((heap, block_size))
     })?;
     let (flags, state) = match kind {
         CpuBuffer::Upload => (D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ),
@@ -1816,6 +1910,141 @@ mod tests {
             pool.reclaim(0, scaled, false);
             assert_eq!(pool.blocks(), expected);
         }
+    }
+
+    #[test]
+    fn buffer_block_sizing_scales_down_for_limited_ram_and_respects_override() {
+        let mib = 1u64 << 20;
+        assert_eq!(buffer_block_for(false, None), BLOCK);
+        assert_eq!(buffer_block_for(true, None), LIMITED_RAM_BUFFER_BLOCK);
+        // Clamped to >= 8 MiB so block / 2 >= BUFFER_MOST (4 MiB).
+        assert_eq!(buffer_block_for(false, Some(0)), 8 * mib);
+        assert_eq!(buffer_block_for(false, Some(1)), 8 * mib);
+        assert_eq!(buffer_block_for(false, Some(16)), 16 * mib);
+        assert_eq!(buffer_block_for(true, Some(32)), 32 * mib);
+        assert_eq!(buffer_block_for(true, Some(64)), BLOCK);
+        assert_eq!(buffer_block_for(true, Some(128)), BLOCK);
+    }
+
+    #[test]
+    fn spare_scale_defaults_on_for_small_vram_and_respects_env_overrides() {
+        use std::ffi::OsStr;
+        let gib = 1u64 << 30;
+        let mib = 1u64 << 20;
+        let mem_8g = Some([6755 * mib, 2000 * mib, 0, 0]);
+        assert!(spare_scale_with(None, Some(6755 * mib)));
+        assert!(spare_scale_with(None, Some(SMALL_VRAM_BUDGET)));
+        assert!(!spare_scale_with(None, Some(SMALL_VRAM_BUDGET + 1)));
+        assert!(!spare_scale_with(None, Some(11 * gib)));
+        assert!(!spare_scale_with(None, None));
+        assert!(!spare_scale_with(None, Some(0)));
+        assert!(!spare_scale_with(Some(OsStr::new("0")), Some(6755 * mib)));
+        assert!(spare_scale_with(Some(OsStr::new("1")), Some(11 * gib)));
+        assert!(spare_scale_with(Some(OsStr::new("")), Some(6755 * mib)));
+        assert!(!spare_scale_with(Some(OsStr::new("")), Some(11 * gib)));
+        assert!(!spare_scale_with(Some(OsStr::new("maybe")), Some(6755 * mib)));
+        // On a 6,755 MiB DXGI budget with 64 MiB texture blocks:
+        // budget / 32 / 64 MiB = 3 blocks, floored by ripe_ahead (12) or STAGING_KEPT (2),
+        // instead of hoarding SPARE_KEPT (64 blocks = 4 GiB) below 85 % use.
+        assert_eq!(texture_spares(mem_8g, SPARE_KEPT, Some(0)), 3);
+        assert_eq!(texture_spares(mem_8g, SPARE_KEPT, Some(DEFAULT_RIPE_BLOCKS)), DEFAULT_RIPE_BLOCKS);
+        assert_eq!(texture_spares(mem_8g, SPARE, Some(DEFAULT_RIPE_BLOCKS)), SPARE);
+    }
+
+    #[test]
+    fn vram_budget_latch_ignores_transient_dips_across_threshold() {
+        let gib = 1u64 << 30;
+        let mib = 1u64 << 20;
+        let slot = AtomicU64::new(0);
+        // Zero readings leave the latch unset.
+        assert_eq!(latch_budget_into(&slot, 0), None);
+        // A transiently low first reading recovers once DXGI reports a normal
+        // budget (e.g. 12 GiB card momentarily at 8 GiB on second 1, then 11 GiB).
+        assert_eq!(latch_budget_into(&slot, 8 * gib), Some(8 * gib));
+        let normal = 11 * gib;
+        assert_eq!(latch_budget_into(&slot, normal), Some(normal));
+        // Subsequent transient dips below 9 GiB do not flip spare_scale back on.
+        assert_eq!(latch_budget_into(&slot, 8 * gib), Some(normal));
+        assert_eq!(latch_budget_into(&slot, 0), Some(normal));
+        assert!(!spare_scale_with(None, latch_budget_into(&slot, 8 * gib)));
+        // A 10 GiB card starting at 9.2 GiB stays above threshold across dips.
+        let slot10 = AtomicU64::new(0);
+        let initial = 9420 * mib;
+        assert_eq!(latch_budget_into(&slot10, initial), Some(initial));
+        assert_eq!(latch_budget_into(&slot10, 8 * gib), Some(initial));
+        assert!(!spare_scale_with(None, latch_budget_into(&slot10, 8 * gib)));
+    }
+
+    #[test]
+    fn add_and_cut_and_take_from_sized_guard_oversized_pieces_and_reclaim_smaller_blocks() {
+        let mib = 1u64 << 20;
+        let block = LIMITED_RAM_BUFFER_BLOCK;
+        let mut pool: Pool<u64> = Pool::new(0);
+        assert!(pool.add_and_cut(99, block, 0, 0, 64 << 10).is_none());
+        assert!(pool.add_and_cut(99, block, 0, mib, 0).is_none());
+        assert!(pool.add_and_cut(99, block, 0, block + mib, 64 << 10).is_none());
+        assert_eq!(pool.blocks(), 0);
+        assert_eq!(pool.free_bytes, 0);
+
+        static SIZED: Mutex<Pool<u64>> = Mutex::new(Pool::new(SPARE));
+        let calls = std::cell::Cell::new(0u64);
+        let make = || {
+            let id = calls.get() + 1;
+            calls.set(id);
+            Some((id, block))
+        };
+        // Oversized, zero-length, or zero-align requests must return None without invoking `make`.
+        assert!(take_from_sized(&SIZED, 0, 64 << 10, block, || Ripe::ALL, make).is_none());
+        assert!(take_from_sized(&SIZED, mib, 0, block, || Ripe::ALL, make).is_none());
+        assert!(take_from_sized(&SIZED, 9 * mib, 64 << 10, block, || Ripe::ALL, make).is_none());
+        assert!(
+            take_from_sized(&SIZED, 17 * mib, 64 << 10, block, || Ripe { started: 0, finished: 0, ahead: 1 }, make)
+                .is_none()
+        );
+        assert_eq!(calls.get(), 0, "oversized pieces must not trigger block allocation");
+        assert_eq!(lock(&SIZED).blocks(), 0);
+
+        // Exactly block/2 fits with ahead == 0; full block fits with ahead > 0.
+        let (p1, id1, _) = take_from_sized(&SIZED, 8 * mib, 64 << 10, block, || Ripe::ALL, make).unwrap();
+        assert_eq!((p1.start, id1), (0, 1));
+        let (p2, id2, _) =
+            take_from_sized(&SIZED, 16 * mib, 64 << 10, block, || Ripe { started: 0, finished: 0, ahead: 1 }, make)
+                .unwrap();
+        assert_eq!((p2.start, id2), (0, 2));
+        {
+            let mut p = lock(&SIZED);
+            assert_eq!(p.blocks(), 3, "1 block for p1, 1 full block for p2, plus 1 empty block made ahead");
+            p.give(p1, 0);
+            p.give(p2, 0);
+            p.reclaim(REST, 0, true);
+            assert_eq!(p.blocks(), 0);
+            assert_eq!(p.free_bytes, 0);
+        }
+
+        // Smaller 16 MiB buffer blocks reclaim 4x more memory than 64 MiB blocks under sparse retention.
+        let simulate = |block_size: u64| -> (u64, u64) {
+            let mut p: Pool<u64> = Pool::new(0);
+            let next = std::cell::Cell::new(0u64);
+            let mut pieces = Vec::new();
+            for _ in 0..64 {
+                let (piece, _, _) = p
+                    .take_sized(mib, 64 << 10, 0, Ripe::ALL, || {
+                        let id = next.get() + 1;
+                        next.set(id);
+                        Some((id, block_size))
+                    })
+                    .unwrap();
+                pieces.push(piece);
+            }
+            for piece in pieces.into_iter().skip(4) {
+                p.give(piece, 0);
+            }
+            p.reclaim(REST, 0, true);
+            let bytes: u64 = p.blocks.iter().flatten().map(|b| b.size).sum();
+            (bytes, p.free_bytes)
+        };
+        assert_eq!(simulate(BLOCK), (64 * mib, 60 * mib));
+        assert_eq!(simulate(LIMITED_RAM_BUFFER_BLOCK), (16 * mib, 12 * mib));
     }
 
     #[test]
